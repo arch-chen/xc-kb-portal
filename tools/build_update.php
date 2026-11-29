@@ -46,6 +46,27 @@ if ($min === '') {
     $min = $from !== '0.0.0' ? $from : (string)($cur['version'] ?? '1.0.0');
 }
 
+/*
+ * 护栏：--from 不能等于或高于要发的版本。
+ *
+ * 踩过：version.json 里已经是 2.7.0，只想补个包就跑了
+ *   php tools/build_update.php --version=2.7.0 --min=2.6.5
+ * 忘了 --from，它默认取 version.json 的当前版本 = 2.7.0，于是「只打比 from 新的迁移」
+ * 这个条件全部不成立 —— 包内 migrations 为 0 个，migrations/2.7.0.php（新建
+ * system_keys 表）没进去。脚本还高高兴兴打印「从 2.7.0 升上来」，装到站上
+ * 就是「侧栏有系统 Key 页、表不存在，一点就 500」。
+ *
+ * 升级包没有迁移文件几乎必然是错的，所以这里直接拒绝，不给「静默出一个
+ * 缺迁移的包」留余地。真要出跨版本空壳包，显式传 --from=0.0.0 即可。
+ */
+if (version_compare($from, $version, '>=')) {
+    fwrite(STDERR, "错误：--from（{$from}）必须低于 --version（{$version}）。\n"
+        . "  --from 是「这份包要从哪个版本升上来」，默认取 version.json 当前版本。\n"
+        . "  忘了传 --from 时它会等于新版本，导致包内一个迁移文件都没有。\n"
+        . "  正确用法：php tools/build_update.php --version={$version} --from=<上一个发布版本>\n");
+    exit(1);
+}
+
 // 要打进 files/ 的内容
 // 注意：install.php 故意不打进去。升级包里带它会把用户已经删掉的安装向导又放回来，
 // 白白多一个暴露面。安装向导只属于全量包（build_release.php）。
@@ -112,13 +133,27 @@ foreach ($include as $item) {
 
 // 迁移文件（只打比 from 新的）
 $migDir = $root . '/migrations';
+$migAdded = 0;
 if (is_dir($migDir)) {
     foreach (glob($migDir . '/*.php') ?: [] as $mig) {
         $v = basename($mig, '.php');
         if (version_compare($v, $from, '>')) {
             $zip->addFile($mig, 'migrations/' . basename($mig));
+            $migAdded++;
         }
     }
+}
+/*
+ * 兜底：本版本自己的迁移文件存在，却一个迁移都没打进包。
+ * 上面的 --from 护栏已能拦住最常见的那种（忘了传 --from）。
+ * 这里再按「包内必须含本版本迁移」直查一次，防的是另一类：--from 传了个
+ * 高于本版本的值、或 migrations 文件名与版本号对不上导致 version_compare
+ * 判断异常。迁移是升级包的核心，缺了它新表就建不出来，宁可报错不出包。
+ */
+if (is_file($migDir . '/' . $version . '.php') && $migAdded === 0) {
+    fwrite(STDERR, "错误：migrations/{$version}.php 存在，但没被打进包（--from={$from}）。\n"
+        . "  发版必须带上本版本的迁移，否则新表/新数据不会建出来。\n");
+    exit(1);
 }
 
 /*
