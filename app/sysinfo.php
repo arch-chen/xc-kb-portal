@@ -425,6 +425,23 @@ function sysinfo_utf8_cut(string $s, int $maxChars): string
 function sysinfo_is_secret_key(string $k): bool
 {
     $k = strtolower($k);
+
+    /*
+     * 短键名必须精确匹配，不能靠「包含」。
+     *
+     * `sk` 是 Secret Key，但它是两个字母——'sk' 不包含 'secret'，
+     * 也不等于 'password'，于是「包含式」清单判它为不敏感，
+     * **对象存储的 Secret Key 会明文返回给 Agent**（2026-11-29 实测出来的漏洞）。
+     *
+     * 只收真正等价于「密钥」的短名。刻意**不含 `ak`**：AccessKey ID 是公开标识
+     * （七牛/阿里云都允许它出现在客户端），而 Agent 判断「这几个桶是不是同一个账号」
+     * 需要它；打码了反而看不出归属。`bucket` / `domain` / `endpoint` / `account`
+     * 同理——它们是**必须能读到的配置值**，不是秘密。
+     */
+    if (in_array($k, ['sk', 'pwd', 'pw', 'pass'], true)) {
+        return true;
+    }
+
     foreach ([
         'secret', 'password', 'passwd', 'pwd', 'token', 'apikey', 'api_key',
         'pepper', 'private', 'credential', 'access_key', 'accesskey',
@@ -588,30 +605,81 @@ function sysinfo_config(bool $plain = false): array
     } catch (Throwable $e) {
     }
 
-    // 存储平台：config 是 JSON，里面的密钥要逐个挑出来打码
+    /*
+     * 存储平台：config 在库里是 **secret_encrypt(json)** —— 整个 JSON 被加密成
+     * 一个 `g1:` 字符串（见 app/web.php 保存时的 secret_encrypt(json_encode(...))）。
+     *
+     * 这里踩过一个很隐蔽的坑：一开始直接 `json_decode($s['config'])`，
+     * 而密文不是 JSON，json_decode 返回 null → `$conf = []` →
+     * **AK / SK / Bucket / 绑定域名 / Endpoint 全部读不到**，而返回值里
+     * 这些字段干脆不存在（不是空串，是"键都没有"），看着像"这个平台没配"。
+     *
+     * 更麻烦的是测试站当时的数据是脚本直接写的明文 JSON，所以测试一直是绿的。
+     * 任何自测用例只要不按真实写入路径（secret_encrypt）造数据，
+     * 这个 bug 就永远照不出来。
+     *
+     * 所以：必须走 provider_config()（它内部判断 g1: 前缀再解密），
+     * 解不开时把原因写进 last_error 让 Agent 看得见，而不是安静给个空对象。
+     */
     $storage = [];
     try {
         $list = all('SELECT id, name, driver, config, enabled, is_primary, sort, status, last_check_at, last_error
                      FROM ' . tbl('storage_providers') . ' ORDER BY sort, id');
         foreach ($list as $s) {
-            $conf = json_decode((string)($s['config'] ?? ''), true);
-            $conf = is_array($conf) ? $conf : [];
+            $raw = (string)($s['config'] ?? '');
+            $conf = provider_config($s);
+            $decryptFailed = ($raw !== '' && !$conf);
+
+            /*
+             * 哪些字段是密钥，**问驱动自己**，不要在这里另立一套判定。
+             *
+             * `storage_driver_fields($driver)` 的第 4 个元素就是「是否加密保存」，
+             * 后台编辑表单正是靠它决定要不要用 password 输入框、要不要回显。
+             * 它就是这件事的唯一事实来源。
+             *
+             * 之前这里用的是 sysinfo_is_secret_key()（按键名包含关键词猜），
+             * 结果 `sk` 因为是两个字母、不含任何关键词而被判为公开 →
+             * **对象存储的 Secret Key 明文返回给 Agent**。
+             * 同一件事写两套判定，漏一个就是安全事故；所以改成共用驱动声明，
+             * 判定仍然保留 sysinfo_is_secret_key() 作为兜底（防自定义驱动没声明）。
+             */
+            $driverSecret = [];
+            if (function_exists('storage_driver_fields')) {
+                foreach (storage_driver_fields((string)$s['driver']) as $fk => $meta) {
+                    if (!empty($meta[3])) {
+                        $driverSecret[(string)$fk] = true;
+                    }
+                }
+            }
+
             foreach ($conf as $ck => $cv) {
-                if (is_string($cv) && $cv !== '' && sysinfo_is_secret_key((string)$ck)) {
+                $isSecret = isset($driverSecret[(string)$ck])
+                    || sysinfo_is_secret_key((string)$ck)
+                    || (is_string($cv) && sysinfo_is_secret_key_value($cv));
+                if ($isSecret && is_string($cv) && $cv !== '') {
                     if (!$plain) {
                         $masked[] = 'storage#' . $s['id'] . '.' . $ck;
                         $conf[$ck] = sysinfo_mask($cv);
                     } else {
                         $unmasked[] = 'storage#' . $s['id'] . '.' . $ck;
+                        $conf[$ck] = sysinfo_secret_plain($cv);
                     }
                 }
             }
-            $storage[] = [
+
+            $row = [
                 'id' => (int)$s['id'], 'name' => (string)$s['name'], 'driver' => (string)$s['driver'],
                 'config' => $conf, 'enabled' => (int)$s['enabled'], 'is_primary' => (int)$s['is_primary'],
                 'sort' => (int)$s['sort'], 'status' => (string)$s['status'],
                 'last_check_at' => (string)($s['last_check_at'] ?? ''), 'last_error' => (string)($s['last_error'] ?? ''),
             ];
+            if ($decryptFailed) {
+                // 明确区分「没配」和「配了但解不开」——后者是 SECRET_KEY 变了或库是别的站拷来的
+                $row['config_error'] = str_starts_with($raw, SECRET_BLOB_PREFIX)
+                    ? '配置已加密但用当前 SECRET_KEY 解不开（config.php 的 security.pepper 可能换过，或这个库来自另一个站点）'
+                    : '配置不是合法的 JSON，也没有加密';
+            }
+            $storage[] = $row;
         }
     } catch (Throwable $e) {
     }

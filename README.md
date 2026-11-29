@@ -437,6 +437,13 @@ python examples/push_qa_csv.py --url https://kb.example.com --key kb_xxx \
 5. **用户接口明确拒绝改口令**（`403 not_allowed`）。改口令走邮件验证流程，不给 API 开后门。还不能把最后一个可用管理员降级或停用（`409 last_admin`）。
 6. **配置写入后立刻读回校验**，值没真落库就返回 500 `write_failed`——「返回成功但值没变」是最难查的失败。
 
+**对象存储的 AK / SK / Bucket / 绑定域名**（`storage_providers`）走一条特殊路径，值得单独说明，因为这里藏过两个坑：
+
+- 库里 `config` 存的是 `secret_encrypt(json_encode($cfg))` —— **整个 JSON 被加密成一个 `g1:` 串**。所以读它必须过 `provider_config()`，不能直接 `json_decode`（密文不是 JSON，会返回 `null`，于是 AK/SK/Bucket/域名全部消失，而且**键根本不存在**，看着像「这个平台没配」）。
+- **哪些字段要打码，问驱动自己**：`storage_driver_fields($driver)` 的第 4 个元素就是「是否加密保存」，后台编辑表单正是靠它决定用不用 password 框。不要另写一套「键名包含关键词」的判定——`sk` 只有两个字母，不含任何关键词，靠猜的结果是 **Secret Key 明文外泄**。
+- 可读性约定：**`ak`（AccessKey ID）、`bucket`、`domain`、`endpoint`、`account` 都明文可读**。AK 是公开标识（云厂商允许它出现在客户端），Agent 判断「几个桶是不是同一账号」需要它；Bucket 和域名更是必须能读到，否则看不出存储位置。只有 `sk` 打码。
+- 密文解不开时返回 `config_error` 字段，明确区分「没配」和「配了但 SECRET_KEY 对不上」。MCP 端会把它渲染成 `⚠ 配置读不出来：…`，并把没填的字段列成 `（未填：ak / bucket / domain）`。
+
 **REST 接口清单：**
 
 ```

@@ -1344,6 +1344,47 @@ agent 拿到 `g1:xxxx` 这种串，看着像密钥，拿去调支付必然失败
 
 开明文需要在 Key 上额外勾「含敏感明文」并二次确认，且**每次**读明文都写 `audit_log`（`syskey.plain_read`）。
 
+### 21.4.1 对象存储的 AK / SK / Bucket / 绑定域名
+
+这组配置存在 `storage_providers.config`，是**整个 JSON 加密**存的（`secret_encrypt(json_encode($cfg))`），
+和其它 `settings` 项（一项一个值）不是同一种形状。读的时候必须过 `provider_config()`：
+
+```php
+$conf = provider_config($s);          // 对，内部判 g1: 前缀再解密
+$conf = json_decode($s['config'], true); // 错，密文不是 JSON → null → 全空
+```
+
+直接 `json_decode` 的后果很误导：`config` 变成空对象，**AK / SK / Bucket / 域名 / Endpoint 的键根本不存在**
+（不是空串），接口和 MCP 都显示成「这个平台什么都没配」。
+
+**哪些字段打码，不要自己猜，问驱动**：
+
+```php
+storage_driver_fields($driver)[$field][3]   // true = 加密保存 / 需要打码
+```
+
+这个标记本来就是后台编辑表单用来决定「用不用 password 输入框」的，是同一件事的唯一事实来源。
+另写一套「键名含 secret/password」的判定会漏——`sk` 只有两个字母，不含任何关键词，结果就是
+**Secret Key 明文返回给 Agent**。
+
+可读性约定（实测下来最合用的一组）：
+
+| 字段 | 处理 | 理由 |
+|---|---|---|
+| `ak` | **明文可读** | AccessKey ID 是公开标识，云厂商允许它出现在客户端 |
+| `bucket` | 明文可读 | 必须能看到存到哪个桶 |
+| `domain` | 明文可读 | 绑定域名 / CDN 域名，运维排查要用 |
+| `endpoint` `account` `root` `operator` | 明文可读 | 都是定位信息，不是秘密 |
+| `sk` | **打码** | 真正的密钥 |
+| `password`（又拍云） | 打码 | 操作员密码 |
+
+密文解不开时（换过 `config.php` 的 `security.pepper`，或库是从别的站拷来的），返回里会有
+`config_error` 字段。MCP 端渲染成 `⚠ 配置读不出来：…`，并把空字段列成 `（未填：ak / bucket / domain）`，
+避免把「解不开」误读成「没配」。
+
+> 排查口诀：Agent 说「存储平台没有 AK」，先确认 `config` 字段是不是 `g1:` 开头。
+> 是 → 走了 `json_decode`（代码问题）；不是 → 库里就是明文，那才是真的没配或旧数据。
+
 ### 21.5 写配置：敏感项自动加密
 
 `POST /v1/system/config` 与 MCP 的 `kb_sys_config_set` 都会做这件事：

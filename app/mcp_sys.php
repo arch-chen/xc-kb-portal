@@ -446,8 +446,29 @@ function mcp_sys_call(string $name, array $args, array $caps): void
                 $txt .= '- #' . $s['id'] . ' ' . $s['name'] . '（' . $s['driver'] . '）'
                     . ($s['enabled'] ? '' : ' [已停用]') . ($s['is_primary'] ? ' [主]' : '')
                     . '　状态=' . $s['status'] . "\n";
+                /*
+                 * 没有 config 有两种完全不同的原因，必须让 Agent 分得清：
+                 *   ① 这个平台确实什么都没填（本地磁盘驱动就只有个 root）
+                 *   ② 填了但用当前 SECRET_KEY 解不开（换过 pepper / 库是别的站拷来的）
+                 * 只说"没有配置"会让 Agent 以为要去补 AK/SK，实际该做的是核对密钥。
+                 */
+                if (!empty($s['config_error'])) {
+                    $txt .= '  - ⚠ 配置读不出来：' . $s['config_error'] . "\n";
+                }
                 foreach ($s['config'] as $ck => $cv) {
                     $txt .= '  - ' . $ck . '：' . (is_scalar($cv) ? (string)$cv : json_encode($cv, JSON_UNESCAPED_UNICODE)) . "\n";
+                }
+                // AK/SK/Bucket/域名 是问得最多的一组，缺失时明说，别让人以为是打码了
+                if (empty($s['config_error']) && $s['config'] !== []) {
+                    $miss = [];
+                    foreach (['ak', 'bucket', 'domain'] as $mk) {
+                        if (!array_key_exists($mk, $s['config']) || (string)$s['config'][$mk] === '') {
+                            $miss[] = $mk;
+                        }
+                    }
+                    if ($miss) {
+                        $txt .= '  - （未填：' . implode(' / ', $miss) . "）\n";
+                    }
                 }
             }
         }
