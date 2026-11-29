@@ -44,6 +44,7 @@ function nav_sub_tabs(string $route): array
             ['admin_content',  '内容',      u('admin_content')],
             ['admin_import',   '导入',      u('admin_import')],
             ['admin_keys',     'API Key',   u('admin_keys')],
+            ['admin_syskeys',  '系统 Key',  u('admin_syskeys')],
             ['admin_files',    '文件存储',  u('admin_files')],
             ['admin_ai',       'AI 与套餐', u('admin_ai')],
             ['admin_pay',      '支付',      u('admin_pay')],
@@ -52,7 +53,11 @@ function nav_sub_tabs(string $route): array
             ['admin_system',   '系统与升级', u('admin_system')],
         ];
         // 条目编辑属于「内容」的下一层，横向子菜单仍高亮「内容」
-        $cur = $route === 'admin_entry_edit' ? 'admin_content' : $route;
+        // 系统 Key 的取明文是 AJAX 端点、不是页面，但它也以 admin 开头，
+        // 若不管就会让侧栏两项同时不高亮（$cur 匹配不到任何项）
+        $cur = $route === 'admin_entry_edit'
+            ? 'admin_content'
+            : ($route === 'admin_syskey_reveal' ? 'admin_syskeys' : $route);
         return ['cur' => $cur, 'items' => $items];
     }
     return ['cur' => '', 'items' => []];

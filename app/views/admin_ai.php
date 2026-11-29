@@ -222,7 +222,10 @@ $yuan = fn(int $cents) => number_format($cents / 100, 2);
 </section>
 
 <section class="panel">
-  <h2 class="panel-title">套餐（<?= count($plans) ?>）</h2>
+  <h2 class="panel-title">套餐（<?= (int)($planTotal ?? count($plans)) ?>）</h2>
+  <?php if ((int)($planTotal ?? 0) > count($plans)): ?>
+    <p class="tiny muted">共 <?= (int)$planTotal ?> 条，这里只显示前 <?= count($plans) ?> 条。建议下架或删除不再使用的套餐——每行都要渲染完整编辑表单，数量过多会让这个页面变得很慢。</p>
+  <?php endif; ?>
   <div class="table-wrap">
     <table class="table">
       <thead><tr><th>名称</th><th>类型</th><th>价格</th><th>内容</th><th>状态</th><th>操作</th></tr></thead>

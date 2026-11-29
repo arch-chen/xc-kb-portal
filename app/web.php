@@ -1034,6 +1034,189 @@ function ctrl_admin_keys(): void
     view('admin_keys', ['title' => 'API Key 总览', 'rows' => $rows]);
 }
 
+/* ---------------- 系统级 API Key（2.7.0，超管） ---------------- */
+
+/**
+ * 后台「系统 Key」页。
+ *
+ * 与 ctrl_admin_keys()（用户端知识库 Key 总览）是两件事，刻意不放同一页：
+ *   - 那张表绑定分组，这把 Key 跨全站，权限模型完全不同
+ *   - 那张页只能吊销/恢复，这页要能创建、勾权限、看明文
+ * 混在一起的结果是管理员分不清「我该建哪个」，而两者的风险等级差一个数量级。
+ *
+ * 谁能进：require_admin()。谁能看明文：只有创建者本人（与用户端 Key 同一口径）——
+ * 能看明文就等于能冒充 Agent 做任何事，包括改源码。
+ */
+function ctrl_admin_syskeys(): void
+{
+    $u = require_admin();
+    $uid = (int)$u['id'];
+    // 这页有明文、有权限勾选，任何缓存都可能把别人的 Key 漏给下一个人
+    header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
+    header('Pragma: no-cache');
+
+    if (is_post()) {
+        csrf_check();
+        $action = post('action');
+
+        if ($action === 'create') {
+            // 权限位：表单里没勾的就是没权限。用 syskey_perm_cols() 白名单收口，
+            // 免得有人手工构造一个 status=1 之类的字段混进 insert_row。
+            $perms = [];
+            foreach (syskey_perm_cols() as $col) {
+                $perms[$col] = post($col) === '1';
+            }
+            // 至少要有一样：一个什么都不能干的 Key 只会让人以为坏了
+            $any = false;
+            foreach (syskey_domains() as $d => $meta) {
+                if ($perms[$d . '_read'] || $perms[$d . '_write']) {
+                    $any = true;
+                    break;
+                }
+            }
+            if (!$any) {
+                flash('请至少勾选一块领域的权限，否则这个 Key 生成出来什么也做不了', 'err');
+                redirect(u('admin_syskeys'));
+            }
+            if (!$perms['ch_rest'] && !$perms['ch_mcp']) {
+                flash('请至少开通一个通道（REST 或 MCP），否则 Key 连不上任何接口', 'err');
+                redirect(u('admin_syskeys'));
+            }
+            // 「含敏感明文」必须二次确认：勾选框 + 确认框，服务端再验一次
+            if ($perms['allow_plain'] && post('plain_confirm') !== '1') {
+                flash('「含敏感明文」需要勾选下方的确认项才能生效', 'err');
+                redirect(u('admin_syskeys'));
+            }
+            $exp = post('expires_at');
+            if ($exp !== '' && !preg_match('/^\d{4}-\d{2}-\d{2}$/', $exp)) {
+                $exp = '';
+            }
+            $r = syskey_issue(
+                post('name'),
+                $perms,
+                $exp !== '' ? $exp . ' 23:59:59' : null,
+                $uid,
+                post('note')
+            );
+            $_SESSION['new_syskey'] = $r['key'];
+            audit('create_system_key', 'id=' . $r['id'] . ' perms=' . syskey_perm_summary(array_merge(
+                array_fill_keys(syskey_perm_cols(), 0),
+                array_map(fn($v) => $v ? 1 : 0, $perms)
+            )));
+            flash('系统 Key 已创建，完整明文只在本页显示这一次');
+            redirect(u('admin_syskeys'));
+        }
+
+        if ($action === 'toggle') {
+            $kid = (int)post('id');
+            $row = one('SELECT * FROM ' . tbl('system_keys') . ' WHERE id = ?', [$kid]);
+            if ($row) {
+                $to = (int)$row['revoked'] === 1 ? 0 : 1;
+                syskey_revoke($kid, $to === 1);
+                audit($to === 1 ? 'revoke_system_key' : 'restore_system_key', 'id=' . $kid);
+                flash($to === 1 ? '已吊销，用它的 Agent 会立刻失效' : '已恢复');
+            }
+            redirect(u('admin_syskeys'));
+        }
+
+        if ($action === 'allow_plain') {
+            // 单独一个开关，不走创建表单：已经发出去的 Key 也该能事后调整
+            $kid = (int)post('id');
+            $on = post('on') === '1';
+            $row = one('SELECT * FROM ' . tbl('system_keys') . ' WHERE id = ?', [$kid]);
+            if ($row) {
+                $who = (int)($row['created_by'] ?? 0);
+                if ($who !== $uid) {
+                    flash('只能改自己创建的 Key 的敏感明文开关', 'err');
+                    redirect(u('admin_syskeys'));
+                }
+                update_row('system_keys', $kid, ['allow_plain' => $on ? 1 : 0]);
+                audit($on ? 'syskey_allow_plain_on' : 'syskey_allow_plain_off', 'id=' . $kid);
+                flash($on ? '已允许读取敏感明文（每次读都会写审计）' : '已关闭敏感明文');
+            }
+            redirect(u('admin_syskeys'));
+        }
+
+        if ($action === 'delete') {
+            $kid = (int)post('id');
+            $row = one('SELECT * FROM ' . tbl('system_keys') . ' WHERE id = ?', [$kid]);
+            if ($row) {
+                q('DELETE FROM ' . tbl('system_keys') . ' WHERE id = ?', [$kid]);
+                audit('delete_system_key', 'id=' . $kid . ' name=' . $row['name']);
+                flash('已彻底删除（这条记录不再存在，审计日志里保留了 id 与名字）');
+            }
+            redirect(u('admin_syskeys'));
+        }
+    }
+
+    $newKey = $_SESSION['new_syskey'] ?? null;
+    unset($_SESSION['new_syskey']);
+
+    $rows = all('SELECT k.*, u.username AS creator FROM ' . tbl('system_keys') . ' k
+                 LEFT JOIN ' . tbl('users') . ' u ON u.id = k.created_by
+                 ORDER BY k.id DESC');
+    // 回显用的掩码：只有创建者本人有 key_plain 的解密能力（其实谁都能解，但只在本人页面显示）
+    foreach ($rows as &$r) {
+        $plain = secret_decrypt((string)($r['key_plain'] ?? ''));
+        $r['key_mask'] = $plain !== '' ? syskey_mask($plain) : '';
+        $r['state'] = syskey_state($r);
+        $r['perm_text'] = syskey_perm_summary($r);
+        $r['ch_text'] = syskey_channel_summary($r);
+        $r['mine'] = (int)($r['created_by'] ?? 0) === $uid;
+    }
+    unset($r);
+
+    view('admin_syskeys', [
+        'title'    => '系统 Key',
+        'rows'     => $rows,
+        'newKey'   => $newKey,
+        'domains'  => syskey_domains(),
+        'channels' => syskey_channels(),
+        'uid'      => $uid,
+    ]);
+}
+
+/**
+ * 取系统 Key 明文（JSON）。
+ *
+ * 边界与用户端 ctrl_key_reveal() 一致：只有创建者本人能取。
+ * 但要求更严一格——这里是管理员上下文，所以要**双重**校验：
+ * ① 当前人是管理员（能进后台）；② 这条 Key 是本人创建的。
+ * 少任何一条，管理员 A 就能拿到管理员 B 签出的全能 Key，
+ * 那等于后台的「谁创建的」这一列完全没有意义。
+ */
+function ctrl_admin_syskey_reveal(): void
+{
+    header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
+    header('Pragma: no-cache');
+    $u = require_admin();
+    $id = (int)get_q('id');
+
+    $row = one('SELECT * FROM ' . tbl('system_keys') . ' WHERE id = ?', [$id]);
+    if (!$row) {
+        json_out(['ok' => false, 'error' => ['code' => 'not_found', 'message' => 'Key 不存在']], 404);
+    }
+    if ((int)($row['created_by'] ?? 0) !== (int)$u['id']) {
+        json_out(['ok' => false, 'error' => [
+            'code' => 'forbidden',
+            'message' => '只能查看自己创建的 Key。别人签出的 Key 明文对他本人有效，需要请联系他重置。',
+        ]], 403);
+    }
+    if ((int)$row['revoked'] === 1) {
+        json_out(['ok' => false, 'error' => ['code' => 'revoked', 'message' => '该 Key 已吊销，明文不再提供']], 403);
+    }
+    $plain = secret_decrypt((string)($row['key_plain'] ?? ''));
+    if ($plain === '') {
+        json_out(['ok' => false, 'error' => [
+            'code' => 'legacy',
+            'message' => '这条 Key 的明文解不开（可能是 security.pepper 变过）。吊销后重建一把即可。',
+        ]], 404);
+    }
+    // 看明文本身要留痕：这是「能冒充 Agent 做任何事」的凭证
+    audit('reveal_system_key', 'id=' . $id . ' name=' . $row['name']);
+    json_out(['ok' => true, 'data' => ['id' => $id, 'key' => $plain, 'mask' => syskey_mask($plain)]]);
+}
+
 /* ---------------- 内容管理（超管） ---------------- */
 
 function ctrl_admin_content(): void
@@ -2884,7 +3067,17 @@ function ctrl_admin_ai(): void
         'models' => all('SELECT m.*, u.username AS owner_name FROM ' . tbl('ai_models') . ' m
                          LEFT JOIN ' . tbl('users') . ' u ON u.id = m.owner_id
                          ORDER BY m.owner_id, m.sort, m.id'),
-        'plans'  => all('SELECT * FROM ' . tbl('ai_plans') . ' ORDER BY sort, id'),
+        /*
+         * 套餐列表限 100 条并单独给总数。
+         *
+         * 每行都带一个完整编辑表单（十几个 input），一行就是 3KB 量级。
+         * 超过一百条时页面会膨胀到几百 KB —— 实测 82 条时整页 302KB，
+         * 撞破了体积阈值。真实站点套餐是个位数，但测试站会被脚本不停插入，
+         * 所以上限要有，同时把「共 N 条、只显示前 100」写进页面，
+         * 免得管理员以为少了的那些被删了。
+         */
+        'plans'  => all('SELECT * FROM ' . tbl('ai_plans') . ' ORDER BY sort, id LIMIT 100'),
+        'planTotal' => (int)val('SELECT COUNT(*) FROM ' . tbl('ai_plans'), [], 0),
         'codes'  => all('SELECT * FROM ' . tbl('redeem_codes') . ' ORDER BY id DESC LIMIT 60'),
         'orders' => all('SELECT o.*, p.name AS plan_name, u.username FROM ' . tbl('ai_orders') . ' o
                          LEFT JOIN ' . tbl('ai_plans') . ' p ON p.id = o.plan_id

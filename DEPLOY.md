@@ -1268,3 +1268,168 @@ URL 里带 `?m=register` 只用于「直接打开注册」和「注册失败后�
 
 自己二次开发要删旧文件时，**优先用删除清单**（不用改代码），但要注意：如果这是你第一次
 给某个站引入删除能力，得靠迁移做一次，从下一个版本起删除清单才生效。
+
+## 21. 系统 Key：把站点本身交给 Agent 运维（2.7.0 起）
+
+前二十章讲的都是「知识库」这个业务：条目、分组、Key、检索。这一章讲的是一套**往外看的**接口——
+让 Agent 能读懂并维护站点本身（版本环境、表结构、路由、源码、配置、用户）。
+
+### 21.1 为什么是「另一张表」而不是给 api_keys 加字段
+
+`api_keys` 的语义是「绑定某个知识库分组，能力 = Key 勾选 ∩ 用户在该分组的权限」，`group_id` 是 `NOT NULL`。
+系统 Key 没有分组概念：它能读整张 `users`、能改 `settings`、能写 `app/*.php`，这些都不可能挂在某个分组下。
+
+硬塞进去只有两条路：塞个假分组 id（然后在 `key_caps()` 里到处加 `if`），或把 `group_id` 改成可空
+（那所有依赖它的 SQL 都要重新审一遍）。两条路都会在某个没改到的地方留下越权口子。
+
+所以：**独立表、独立前缀、独立鉴权链、独立管理页**。
+
+| | 知识库 Key | 系统 Key |
+|---|---|---|
+| 表 | `api_keys` | `system_keys` |
+| 前缀 | `kb_` | `kbsys_` |
+| 鉴权函数 | `api_auth()` | `syskey_auth()` |
+| 能力模型 | 分组 ∩ 用户权限 | 四块领域 × 读/写 |
+| 管理页 | `?r=admin_keys` | `?r=admin_syskeys` |
+| 通道 | REST + MCP 同一套 | REST / MCP **分别勾选** |
+
+两者**互不通用**：拿 `kb_` 打 `/v1/system/*` 直接 401，拿 `kbsys_` 打 `/v1/entries` 也过不去。有测试覆盖。
+
+### 21.2 分流点在哪，以及顺序为什么不能反
+
+```php
+// app/api.php，在 $auth = api_auth() 之前
+if (str_starts_with(api_token(), SYSKEY_PREFIX)) {
+    sysapi_handle();
+    exit;
+}
+$auth = api_auth();
+```
+
+必须在 `api_auth()` **之前**判断。反过来的话，`api_auth()` 只查 `api_keys` 表，拿 `kbsys_` 的 Key
+去查必然是 `null`，会回一个「Key 缺失、无效、已吊销或已过期」——把「你走错体系了」伪装成「你的 Key 坏了」，
+排查时会往完全错误的方向走。
+
+`app/mcp.php` 里同一位置有一份等价的分流，落到 `mcp_sys_handle()`。
+
+### 21.3 四块领域与「写隐含读」
+
+| 领域 | 列前缀 | 覆盖 |
+|---|---|---|
+| 系统信息 | `sys_` | 版本、环境、表结构、路由表 |
+| 源代码 | `src_` | 目录树（无正文）、读文件、受控写/删 |
+| 配置参数 | `cfg_` | `settings` 全集、敏感值打码 |
+| 用户数据 | `usr_` | 用户/分组/授权清单，改状态与角色 |
+
+每块两个勾。**写权限隐含读**：只勾 `src_write` 也能调 `kb_sys_read`——不能读就没法写（乐观锁需要先读 `sha256`）。
+这条合并逻辑在 `sysapi_guard()` 与 `mcp_sys_call()` 的 `$can` 闭包里，`syskey_can()` 本身**不合并**，
+因为它还要用来回答「这个 Key 到底被授了什么」给 `?r=admin_syskeys` 展示。
+
+### 21.4 敏感值：打码是默认，明文要单独开
+
+判定两条并列（`app/sysinfo.php`）：
+
+1. **键名含关键词**：`secret` / `password` / `pwd` / `token` / `api_key` / `private` / `pay_key` …
+2. **值是本系统密文**（`g1:` 开头，即 `secret_encrypt()` 的产物）
+
+第 2 条是 2.7.0 发版前实测补上的，它兜住了一类光靠键名抓不到的情况：邮件 SMTP 密码存在 `mail_pass`，
+键名里没有 `password`（`pass` 也不是关键词），值又是密文，于是**原样返回给了系统 Key**。
+加了「`g1:` 一律视为敏感」之后，凡是加密存的都跑不掉，不必再指望关键词清单完备。
+
+反过来，`plain=1` 拿到的是**解密后的可用值**，不是库里那串 `g1:`。这条也踩过：早期直接返回库值，
+agent 拿到 `g1:xxxx` 这种串，看着像密钥，拿去调支付必然失败。`sysinfo_secret_plain()` 负责这件事，
+它对非密文输入原样返回（不能直接用 `secret_decrypt()`——那个对非密文返回空串，会把 `site_name` 抹掉）。
+
+**打码结果对密文是全遮挡**（6 个圆点）。保留前 4 位会让结果是 `g1:3••••••Fw==`，很像一个能用的 Key。
+
+开明文需要在 Key 上额外勾「含敏感明文」并二次确认，且**每次**读明文都写 `audit_log`（`syskey.plain_read`）。
+
+### 21.5 写配置：敏感项自动加密
+
+`POST /v1/system/config` 与 MCP 的 `kb_sys_config_set` 都会做这件事：
+
+```php
+if ($isSecretKey && $new !== '' && !str_starts_with($new, SECRET_BLOB_PREFIX)) {
+    $toStore = secret_encrypt($new);   // 明文进来，密文入库
+}
+```
+
+不加密的后果不是「不够安全」，是**功能直接坏掉**：`pay_conf()` 用 `secret_decrypt()` 读 `pay_key`，
+对非 `g1:` 输入返回空串，于是接口回「保存成功」，支付当场变成「未配置」，下单和退款全坏，
+而错误信息里没有任何线索指向这次写入。
+
+回执里 `encrypted: true` + 打码值，不回声明文。
+
+### 21.6 受控写入：沙箱、白名单、备份、乐观锁
+
+写源码是这个功能里唯一能造成不可逆后果的动作，四道闸：
+
+1. **沙箱**：`realpath` 必须落在站点根内；`config.php`、`storage/`、`data/`、`.git/` 一律拒写。
+2. **扩展名白名单 + 点文件禁令**：`php/js/css/html/md/txt/json/xml/ini/conf/sql/yml/yaml/example`；
+   以 `.` 开头的文件（`.htaccess` / `.user.ini` / `.env`）全拒。
+3. **写前备份**：原文件复制到 `storage/sysbak/<时间戳>_<随机>/<文件名>`，删除则进 `storage/sysdel/`。
+4. **乐观锁**：带上 `base_sha256`，与当前文件不符就 400 并**不写**。
+
+第 2 条的白名单最初只写在「覆盖已有文件」分支末尾，**新建文件完全不过白名单**——`app/x.phpd` 覆盖被拒、
+新建却放行。更麻烦的是 `.user.ini` 的扩展名是 `ini`，正在白名单里，而它能被设成 `auto_prepend_file`，
+等于任意代码执行。修法是把判定提到 `sysinfo_resolve_path()` 开头，两条路共用**一处**判定。
+同一件事写两遍，改一边忘另一边就是下一个洞。
+
+备份目录只保留最近 20 份（`sysinfo_sysbak_gc()`），`sysbak` 与 `sysdel` 都算。
+
+### 21.7 升级与运维
+
+**要迁移**：`migrations/2.7.0.php` 建表。字段清单与 `app/db.php` 的 `$tables['system_keys']` 必须**逐字一致**——
+新装站走 `schema_install()`，老站走迁移，两处不一致就会长成两副样子，后面按列取值的地方静默失败。
+有测试真装一个 2.7.0 新站，与升级站按 `PRAGMA` 逐列比对（列名/顺序/类型/非空/默认值/主键）。
+
+**Key 值只在创建时显示一次**，库里存 `sha256`。丢了只能吊销重建。
+
+**审计**：`audit_log` 里 `action` 以 `syskey.` 开头，`detail` 带 `#key<id>`：
+
+```sql
+SELECT created_at, action, detail, ip FROM audit_log
+WHERE action LIKE 'syskey.%' ORDER BY id DESC LIMIT 50;
+```
+
+关注的几条：`syskey.file_write` / `syskey.file_delete` / `syskey.plain_read` / `syskey.config_write`。
+
+**备份注意**：`storage/sysbak` 与 `storage/sysdel` 里是**源码明文**（含被删掉的文件）。
+如果站点会打包迁移，注意这两个目录不要一起带走或外发。它们已在 nginx 屏蔽清单里（`storage` 整目录），
+直链访问是 404。
+
+**轮换**：`?r=admin_syskeys` 上直接吊销 + 新建。吊销立即生效（`syskey_auth()` 每次查库，不缓存）。
+创建者被停用后，其名下系统 Key 全部失效——判定实时按 `users.status` 算，不依赖创建时的快照。
+
+### 21.8 给 Agent 的推荐调用顺序
+
+REST：
+
+```
+GET /v1/system/me                 先问「我有什么权限」，不要靠猜
+GET /v1/system/overview           版本 + 规模，一眼看清这是什么站
+GET /v1/system/schema             表结构
+GET /v1/system/routes             全部路由 → 找功能在哪个文件
+GET /v1/system/tree               目录树 + 行数 + 用途摘要（无正文）
+GET /v1/system/file?file=app/nav.php&max_lines=200
+POST /v1/system/file              {file, content, base_sha256}
+```
+
+MCP 是同一批能力的工具化版本，共 13 个：`kb_sys_overview`、`kb_sys_schema`、`kb_sys_routes`、
+`kb_sys_tree`、`kb_sys_read`、`kb_sys_write`、`kb_sys_delete`、`kb_sys_config`、`kb_sys_config_set`、
+`kb_sys_users`、`kb_sys_groups`、`kb_sys_user_set`、`kb_sys_audit`。
+
+`tools/list` **按当前 Key 的权限过滤**：没勾 `src_read` 就不会列出 `kb_sys_read`，agent 不会去调一个注定 403 的工具。
+
+### 21.9 通道分离：为什么分别勾选
+
+只想让 Agent 通过 MCP 连（不给 REST）、或者反过来，都是真实需求——REST 的 Key 会进 access log、
+可能被前端代码引用；MCP 的 Key 通常放在客户端的配置里。混成一个开关，等于强迫用户接受更宽的那一面。
+
+被拒时的表现要看通道：
+
+- REST：HTTP **403** + `error.code = "channel_disabled"`
+- MCP：HTTP **200** + JSON-RPC `error.code = -32003`
+
+MCP 用 200 是对的：协议层错误走 `error` 对象，用 HTTP 状态码表达会让客户端当成传输失败去重试。
+排查时别只看状态码，要看 body。

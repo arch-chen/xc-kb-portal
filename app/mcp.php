@@ -16,7 +16,20 @@ function mcp_respond($payload, int $status = 200): void
 {
     http_response_code($status);
     header('Content-Type: application/json; charset=utf-8');
-    echo json_encode($payload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+    // 与 json_out() 同样的编码兜底：非法 UTF-8 会让 json_encode 返回 false，
+    // echo 出来是空串，客户端只能看到「200 但没内容」，极难定位。
+    $flags = JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES;
+    if (defined('JSON_INVALID_UTF8_SUBSTITUTE')) {
+        $flags |= JSON_INVALID_UTF8_SUBSTITUTE;
+    }
+    $out = json_encode($payload, $flags);
+    if ($out === false) {
+        $out = json_encode([
+            'jsonrpc' => '2.0', 'id' => null,
+            'error' => ['code' => -32603, 'message' => '响应编码失败：' . json_last_error_msg()],
+        ], JSON_UNESCAPED_UNICODE);
+    }
+    echo $out;
     exit;
 }
 
@@ -366,6 +379,17 @@ function mcp_handle(): void
     }
 
     // 先鉴权：缺 Key 时给 401 + WWW-Authenticate，客户端才知道要带凭证
+    /*
+     * 系统 Key 分流（2.7.0）：kbsys_ 前缀走 mcp_sys_handle()，另一套工具集。
+     * 放在这里而不是 mcp_handle() 开头，是因为要复用上面已做的 OPTIONS/JSON 解析/
+     * mcp_enabled() 三道检查——重复一遍必然有一天两边不一致。
+     * api_auth() 只查 api_keys，系统 Key 在那张表里必然查不到，所以必须先分。
+     */
+    if (str_starts_with(api_token(), SYSKEY_PREFIX)) {
+        mcp_sys_handle($payload);
+        exit;
+    }
+
     $auth = api_auth();
     if (!$auth) {
         header('WWW-Authenticate: Bearer realm="kb-portal", error="invalid_token"');

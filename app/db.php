@@ -230,6 +230,46 @@ function schema_install(bool $fresh = false): void
         created_at $DT NULL
     )$ENG";
 
+    /*
+     * 系统级 Key（2.7.0）：给 Agent 读取/维护整个站点用，与 api_keys 完全分开。
+     *
+     * 为什么不复用 api_keys：那张表的 group_id 是 NOT NULL，语义是「这个 Key
+     * 绑定某个知识库分组，能力 = Key 勾选 ∩ 用户在该组的权限」。系统 Key 没有
+     * 分组概念，套进去只能塞个假分组 id，然后在 key_caps() 里到处加 if，
+     * 迟早有一处漏掉就变成越权。
+     *
+     * 权限按领域分四块，每块各自读/写：sys=系统信息、src=源代码、cfg=配置参数、
+     * usr=用户数据。通道也是分开的：ch_rest / ch_mcp 分别勾选——只想让 Agent
+     * 通过 MCP 连、不给 REST 是常见需求（反之亦然）。
+     *
+     * allow_plain 控制敏感值（支付密钥、SMTP 密码、AI Key、密码哈希）是否给明文；
+     * 关着的时候一律打码。打开后每次读明文都写 audit_log。
+     */
+    $tables['system_keys'] = "CREATE TABLE IF NOT EXISTS {T}system_keys (
+        id $PK,
+        name {$VC(120)} NOT NULL,
+        key_prefix {$VC(24)} NOT NULL,
+        key_hash {$VC(64)} NOT NULL,
+        key_plain $TEXT NULL,
+        note {$VC(500)} NULL,
+        ch_rest $TINY NOT NULL DEFAULT 1,
+        ch_mcp $TINY NOT NULL DEFAULT 0,
+        sys_read $TINY NOT NULL DEFAULT 1,
+        sys_write $TINY NOT NULL DEFAULT 0,
+        src_read $TINY NOT NULL DEFAULT 0,
+        src_write $TINY NOT NULL DEFAULT 0,
+        cfg_read $TINY NOT NULL DEFAULT 0,
+        cfg_write $TINY NOT NULL DEFAULT 0,
+        usr_read $TINY NOT NULL DEFAULT 0,
+        usr_write $TINY NOT NULL DEFAULT 0,
+        allow_plain $TINY NOT NULL DEFAULT 0,
+        expires_at $DT NULL,
+        last_used_at $DT NULL,
+        revoked $TINY NOT NULL DEFAULT 0,
+        created_by $INT NOT NULL DEFAULT 0,
+        created_at $DT NULL
+    )$ENG";
+
     $tables['entry_grams'] = "CREATE TABLE IF NOT EXISTS {T}entry_grams (
         id $PK,
         entry_id $INT NOT NULL,
@@ -549,7 +589,7 @@ function schema_install(bool $fresh = false): void
     )$ENG";
 
     if ($fresh) {
-        $order = ['ai_agent_msgs', 'ai_agent_runs', 'pay_events', 'ai_tasks', 'ai_orders', 'redeem_logs', 'redeem_codes', 'ai_calls', 'credit_logs', 'credit_wallets', 'user_plans', 'ai_plans', 'ai_models', 'storage_jobs', 'attachment_replicas', 'attachments', 'storage_providers', 'mail_log', 'email_codes', 'audit_log', 'throttle', 'entry_versions', 'entry_grams', 'doc_links', 'api_keys', 'entries', 'group_user', 'groups', 'settings', 'users'];
+        $order = ['ai_agent_msgs', 'ai_agent_runs', 'pay_events', 'ai_tasks', 'ai_orders', 'redeem_logs', 'redeem_codes', 'ai_calls', 'credit_logs', 'credit_wallets', 'user_plans', 'ai_plans', 'ai_models', 'storage_jobs', 'attachment_replicas', 'attachments', 'storage_providers', 'mail_log', 'email_codes', 'audit_log', 'throttle', 'entry_versions', 'entry_grams', 'doc_links', 'system_keys', 'api_keys', 'entries', 'group_user', 'groups', 'settings', 'users'];
         foreach ($order as $t) {
             $pdo->exec('DROP TABLE IF EXISTS ' . tbl($t));
         }
@@ -567,6 +607,7 @@ function schema_install(bool $fresh = false): void
         'CREATE INDEX IF NOT EXISTS {T}idx_grams ON {T}entry_grams (gram)',
         'CREATE INDEX IF NOT EXISTS {T}idx_grams_entry ON {T}entry_grams (entry_id)',
         'CREATE INDEX IF NOT EXISTS {T}idx_keys_hash ON {T}api_keys (key_hash)',
+        'CREATE INDEX IF NOT EXISTS {T}idx_syskeys_hash ON {T}system_keys (key_hash)',
         'CREATE INDEX IF NOT EXISTS {T}idx_doclinks_doc ON {T}doc_links (doc_id)',
         'CREATE INDEX IF NOT EXISTS {T}idx_entries_qfp ON {T}entries (group_id, qfp)',
         'CREATE INDEX IF NOT EXISTS {T}idx_versions_entry ON {T}entry_versions (entry_id)',

@@ -12,5 +12,7 @@ if (!is_file(__DIR__ . '/config.php')) {
 
 require __DIR__ . '/app/bootstrap.php';
 require __DIR__ . '/app/api.php';
+// 系统级 Key 的 /v1/system/* 路由（2.7.0）。与知识库路由共用入口，按 Key 前缀分流。
+require __DIR__ . '/app/sysapi.php';
 
 api_handle();

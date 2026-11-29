@@ -150,6 +150,22 @@ function api_handle(): void
         json_out(['ok' => true, 'data' => ['service' => app_name(), 'version' => APP_VERSION]]);
     }
 
+    /*
+     * 系统 Key 分流（2.7.0）。
+     *
+     * 必须在 api_auth() **之前**按前缀判断：api_auth() 只查 api_keys 表，
+     * 拿 kbsys_ 的 Key 去查必然是 null，会直接回一个「Key 无效」——
+     * 而真正的原因是这个 Key 属于另一套体系。
+     *
+     * 两条链在这里彻底分开，互不交叉：
+     *   kbsys_ → sysapi_handle()（四块领域 × 读/写，通道 ch_rest）
+     *   kb_    → 下面的知识库逻辑（分组 ∩ 用户权限，通道不限）
+     */
+    if (str_starts_with(api_token(), SYSKEY_PREFIX)) {
+        sysapi_handle();
+        exit;
+    }
+
     $auth = api_auth();
     if (!$auth) {
         api_fail('unauthorized', 'API Key 缺失、无效、已吊销或已过期', 401);

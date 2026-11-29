@@ -134,5 +134,9 @@ if ($curSlug !== '') {
 <script src="<?= e(asset('group-rename.js')) ?>?v=<?= e(asset_ver('group-rename.js')) ?>"></script>
 <script src="<?= e(asset('ai-guide.js')) ?>?v=<?= e(asset_ver('ai-guide.js')) ?>"></script>
 <script src="<?= e(asset('agent-side.js')) ?>?v=<?= e(asset_ver('agent-side.js')) ?>"></script>
+<?php /* 只在系统 Key 页加载：这脚本一两行逻辑，没必要全站都带一趟请求 */ ?>
+<?php if (($route ?? '') === 'admin_syskeys'): ?>
+<script src="<?= e(asset('syskey.js')) ?>?v=<?= e(asset_ver('syskey.js')) ?>"></script>
+<?php endif; ?>
 </body>
 </html>

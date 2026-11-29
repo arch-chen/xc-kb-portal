@@ -34,6 +34,7 @@
 | **访客（未登录）** | 访问站点根地址看到**对外落地页**（`?r=landing`）：能力介绍、三步上手、三种接口说明、源码仓库入口。已登录用户访问根地址仍是工作台，习惯不变（见 `DEPLOY.md` 第 19 章） |
 | **界面说明** | 表单页只留「标签 + 输入框 + 按钮」，原理、排查步骤、安全提醒都收进文字旁的**小问号**：鼠标悬停 / 键盘 Tab / 手机点一下才展开。报错状态和要照抄的内容仍在明面上（见 `DEPLOY.md` 第 18 章） |
 | **来源入口** | 本系统 MIT 开源，**每个页面右上角有一个 GitHub 仓库入口且不可隐藏**。写死常量 `KB_REPO_URL`，不读配置，后台没有开关（见 `DEPLOY.md` 第 19.2、20.6 节）。2.5.0 曾在侧栏和页脚各放一份，2.6.0 按要求收敛为每页仅右上角一处 |
+| **系统 Key（2.7.0）** | 管理员在后台「系统 Key」页签发的**另一套** Key（前缀 `kbsys_`），让 Agent 读懂并维护站点本身：系统信息（环境 / 表结构 / 路由表 / 审计）、源代码（目录树、文件正文、受控写入）、配置参数、用户数据。四块领域各自独立勾读/写，REST 与 MCP 两个通道也要分别勾选；敏感值默认打码，要看明文需单独开「含敏感明文」并二次确认、每次读都写审计。**与用户端知识库 Key 完全独立**（不同表、不同前缀、不同鉴权链，互相不能冒充），见 `DEPLOY.md` 第 21 章 |
 
 内容有两种形态，可以混用：
 
@@ -407,6 +408,82 @@ python examples/push_qa_csv.py --url https://kb.example.com --key kb_xxx \
 - 登录/未登录都能看，只是右上角按钮不同；「我的 API Key」页面底部也有入口。
 - `.htaccess` 里加了 `^llms\.txt$ → llms.php` 的 rewrite；nginx 想用 `/llms.txt` 就加 `location = /llms.txt { rewrite ^ /llms.php last; }`，不配也能直接访问 `/llms.php`。
 - 新增文件：`app/views/docs.php`、`assets/docs.css`、`llms.php`；这两个入口已加进更新包与全量包的 `$include`。
+
+### 5.8 系统 Key：让 Agent 读懂并维护站点本身（2.7.0）
+
+上面 5.1~5.7 讲的都是**知识库内容**——问答和文档。但很多时候你想问的是系统本身：「这个路由是哪注册的」「某张表有哪些字段」「支付密钥现在配的是什么」。以前只能把文件贴给 AI。
+
+2.7.0 新增一套**系统 Key**。它在后台「系统 Key」页签发，前缀 `kbsys_`（知识库 Key 是 `kb_`），**两套体系完全独立**：不同表（`system_keys` vs `api_keys`）、不同前缀、不同鉴权链。拿 `kbsys_` 的 Key 打知识库接口会被分流程拦住，反过来也一样——`api_auth()` 只查 `api_keys`，拿系统 Key 去查必然是 null，所以分流必须按前缀**在 `api_auth()` 之前**做。
+
+**权限是四块领域 × 读写，各自独立勾选：**
+
+| 领域 | 键前缀 | 能做什么 |
+|---|---|---|
+| 系统信息 | `sys` | 版本与环境、表结构与字段、全部路由表、审计日志 |
+| 源代码 | `src` | 目录树（含行数与一句话用途）、按路径读正文、受控写入与删除 |
+| 配置参数 | `cfg` | 读 settings / 支付 / 邮件 / AI / 站点 / 模型 / 存储配置，可单项写 |
+| 用户数据 | `usr` | 用户、分组、授权关系；可改昵称/邮箱/角色/启停，**不能改口令** |
+
+**通道也要分别勾**（`ch_rest` / `ch_mcp`）。只给 MCP 的 Key 拿去打 REST 会回 `403 channel_disabled`，文案直接说「这个 Key 没开通 REST 通道」——不是含糊的 401，因为「Key 无效」和「通道没开」是两种完全不同的排查方向。
+
+**几条刻意的边界：**
+
+1. **写权限隐含读**。能改文件的人当然能看文件，所以判定在 `sysapi_guard()` / `mcp_sys_call()` 里合并。但 `syskey_can()` 本身**不合并**——管理页要能分别显示「只读」和「读写」。
+2. **源码只读时给元信息**。目录树返回路径、行数、一句话用途，**不含文件正文**；要正文必须按路径单独取，一次一个文件，2MB 上限，前 8KB 含 `\0` 判为二进制直接拒。
+3. **敏感值默认打码**（`sk_l••••••mnop`）。两条判定并列：键名含 secret / password / token / apikey / pepper / pay_key 等，**或是本系统的密文（`g1:` 开头）**——后者兜住「键名看不出来但确实加密存了」的情况（例如 `mail_pass`）。值以 `sk-` / `whsec_` / `ghp_` / `AIza` / `kbsys_` / `kb_` 开头且 ≥16 位的也算。密文的打码是**全遮挡**（6 个点），不保留 `g1:` 前缀，免得看起来像一把能用的 Key。
+
+   要看明文得在 Key 上单独勾「含敏感明文」，**创建时二次确认**，之后每次读明文都写 `syskey.plain_read` 审计。**明文是解密后的可用值**，不是库里那串 `g1:` 密文。反过来，通过接口**写**敏感项时服务端会自动 `secret_encrypt()` 再入库——不加密的话 `pay_conf()` 用 `secret_decrypt()` 读会得到空串，等于「保存成功」之后支付当场坏掉。
+4. **源码写是受控写入**：只能写站点根以内、扩展名白名单（php/js/css/html/md/txt/json/xml/ini/conf/sql/yml/yaml/example）、**禁写点文件**（`.user.ini` 的扩展名是 `ini` 在白名单里，但它能被设成 `auto_prepend_file` → 任意代码执行）、禁写 `config.php` / `storage/` / `data/` / `.git/` / `_test/` / `dist/`。每次写前备份到 `storage/sysbak/`，**带 `base_sha256` 乐观锁**——读文件时拿到哈希，写回必须原样带上，期间被别人改过就拒绝并提示「文件已经变了，请重读」，不会盲覆盖。
+5. **用户接口明确拒绝改口令**（`403 not_allowed`）。改口令走邮件验证流程，不给 API 开后门。还不能把最后一个可用管理员降级或停用（`409 last_admin`）。
+6. **配置写入后立刻读回校验**，值没真落库就返回 500 `write_failed`——「返回成功但值没变」是最难查的失败。
+
+**REST 接口清单：**
+
+```
+GET    /v1/system/me              当前 Key 的权限与通道
+GET    /v1/system/overview        版本、环境、计数
+GET    /v1/system/env             运行环境（PHP/扩展/DB）
+GET    /v1/system/schema          表结构与字段
+GET    /v1/system/routes          全部路由（从源码解析，不维护手抄清单）
+GET    /v1/system/tree            目录树（不含正文）
+GET    /v1/system/file?file=...   读文件正文（参数名是 file，不是 path）
+POST   /v1/system/file            写文件（新建/更新，带 base_sha256）
+DELETE /v1/system/file?file=...   删文件（先备份，备份失败则中止）
+GET    /v1/system/config          配置（默认打码）
+GET    /v1/system/config/{key}    单项配置
+POST   /v1/system/config          改单项配置
+GET    /v1/system/users           用户列表
+GET    /v1/system/groups          分组列表
+GET    /v1/system/grants          授权关系
+POST   /v1/system/user            改用户（不能改口令）
+GET    /v1/system/audit           审计日志
+```
+
+> **接口参数名是 `file=` 不是 `path=`**：`path` 被路由参数占着（`api.php?path=/v1/system/file`），PHP 只保留最后一个，传 `path=app/nav.php` 会让 `api_path()` 拿到 `/app/nav.php`，报「接口不存在」。POST body 里 `file` 和 `path` 都收。
+
+**MCP 工具**（`/mcp.php`，`serverInfo.name = kb-portal-sys`）：`kb_sys_overview`、`kb_sys_schema`、`kb_sys_routes`、`kb_sys_audit`、`kb_sys_tree`、`kb_sys_read`、`kb_sys_write`、`kb_sys_delete`、`kb_sys_config`、`kb_sys_config_set`、`kb_sys_users`、`kb_sys_groups`、`kb_sys_user_set`。
+
+无权限的工具**不会出现在 `tools/list` 里**（模型看到用不了的工具会反复试），且 `tools/call` 每次都**重新判一次权限**（客户端可能缓存了旧工具列表）。
+
+```bash
+# 只读系统信息
+curl --noproxy '*' -H "Authorization: Bearer kbsys_xxx" \
+  "https://你的域名/api.php?path=/v1/system/overview"
+
+# 读一个文件（拿到 sha256，写回时要用）
+curl --noproxy '*' -H "Authorization: Bearer kbsys_xxx" \
+  "https://你的域名/api.php?path=/v1/system/file&file=app/nav.php"
+
+# 受控写入（乐观锁：base_sha256 必须与当前一致）
+curl --noproxy '*' -X POST -H "Authorization: Bearer kbsys_xxx" \
+  -H "Content-Type: application/json" \
+  -d '{"file":"app/nav.php","content":"...","base_sha256":"上一步拿到的值"}' \
+  "https://你的域名/api.php?path=/v1/system/file"
+```
+
+**给 ChatGPT 接系统 Key 时**同样要注意：连接器只认 OAuth 换来的 Token，不认静态 Key，所以必须用 `mcp.php?key=kbsys_...` 这种地址形式，身份验证选「无需身份验证」。`?key=` 会进 access log，建议给第三方单独发一把**只读**的系统 Key。
+
+**升级注意**：2.7.0 新增 `system_keys` 表（不动老表）。新装走 `schema_install()`，老站走 `migrations/2.7.0.php`，两处 DDL 必须逐字一致——否则新装站和升级站会长成两副样子，之后按列取值静默失败（2.5.0 栽过一次）。测试里专门有一条「真装一个新站，把两边 PRAGMA 结果逐列比对」来守这条。
 
 ---
 

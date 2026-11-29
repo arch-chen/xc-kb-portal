@@ -1782,3 +1782,30 @@ html[data-theme="dark"] .tip { color: var(--muted); background: var(--bg-soft); 
   font-variant-numeric: tabular-nums; min-width: 42px;
 }
 .authcfg-clear { margin-top: 12px; }
+
+/* ============ 系统 Key 页（2.7.0） ============ */
+/* 领域权限：一行一块，左边名字+说明、右边两个勾选框。
+   不用表格是为了在窄屏能自然折行（.perm-table 那种在手机上会横向溢出）。 */
+.perm-grid { display: flex; flex-direction: column; gap: 2px; }
+.perm-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 14px;
+  padding: 9px 12px; border-radius: 9px; background: var(--bg-soft);
+  border: 1px solid var(--border);
+}
+.perm-name { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.perm-name b { font-size: 13.5px; }
+.perm-name .tiny { line-height: 1.45; }
+@media (max-width: 560px) {
+  .perm-row { flex-direction: column; align-items: flex-start; gap: 8px; }
+}
+
+/* 表单里的分组块（与 .field-group 区分：这个是带上下留白的一整块） */
+.field { display: flex; flex-direction: column; gap: 8px; margin: 4px 0; }
+
+/* 「允许明文」：勾选框本身要显眼一点，因为它改变的是泄露面 */
+.check-warn { color: var(--danger, #c0392b); font-weight: 600; }
+.plain-confirm { margin-top: 2px; }
+.plain-confirm[hidden] { display: none !important; }
+
+/* 表格右侧动作列：多个 form 竖着排会很高，横排更省地方 */
+.row-actions { display: flex; gap: 10px; justify-content: flex-end; align-items: center; flex-wrap: wrap; }

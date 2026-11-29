@@ -43,6 +43,9 @@ require BASE_PATH . '/app/github_link.php';
 require BASE_PATH . '/app/authbg.php';
 require BASE_PATH . '/app/ui.php';
 require BASE_PATH . '/app/nav.php';
+// 系统级 Key（2.7.0）：与用户端知识库 Key 完全分开的一套
+require BASE_PATH . '/app/syskey.php';
+require BASE_PATH . '/app/sysinfo.php';
 // install.php 在引导之前就要用这些部署文案，所以这里用 require_once 防止重复声明
 require_once BASE_PATH . '/app/deploy.php';
 
@@ -195,7 +198,28 @@ function json_out($data, int $code = 200): void
 {
     http_response_code($code);
     header('Content-Type: application/json; charset=utf-8');
-    echo json_encode($data, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+    /*
+     * JSON_INVALID_UTF8_SUBSTITUTE（PHP 7.2+）把非法字节换成 U+FFFD，
+     * 避免整个响应变成空串。
+     *
+     * 为什么需要：json_encode() 遇到非法 UTF-8 会**失败并返回 false**，
+     * 而 `echo false` 输出的是空字符串 —— 客户端看到「HTTP 200 但 body 为空」，
+     * 完全看不出是编码问题。2.7.0 做系统 Key 时踩过：某个文件头注释的汉字被
+     * 截在半个字符上，整个 /v1/system/tree 响应变空，排查绕了很久。
+     */
+    $flags = JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES;
+    if (defined('JSON_INVALID_UTF8_SUBSTITUTE')) {
+        $flags |= JSON_INVALID_UTF8_SUBSTITUTE;
+    }
+    $out = json_encode($data, $flags);
+    if ($out === false) {
+        // 兜底：连替换都失败时给一个能看懂的 JSON，而不是空响应
+        $out = json_encode([
+            'ok' => false,
+            'error' => ['code' => 'encode_error', 'message' => '响应编码失败：' . json_last_error_msg()],
+        ], JSON_UNESCAPED_UNICODE);
+    }
+    echo $out;
     exit;
 }
 

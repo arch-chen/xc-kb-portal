@@ -18,5 +18,8 @@ if (!is_file(__DIR__ . '/config.php')) {
 require __DIR__ . '/app/bootstrap.php';
 require __DIR__ . '/app/api.php';
 require __DIR__ . '/app/mcp.php';
+// 系统 Key 的 MCP 工具集（2.7.0）。必须排在 mcp.php 之后：
+// mcp_sys_handle() 要用 mcp.php 里的 mcp_respond/mcp_error/mcp_result 那批协议函数。
+require __DIR__ . '/app/mcp_sys.php';
 
 mcp_handle();
