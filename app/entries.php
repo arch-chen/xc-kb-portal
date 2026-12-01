@@ -101,9 +101,31 @@ function paginate(int $total, int $perPage, int $page): array
     ];
 }
 
-/** 生成 API Key 明文与入库数据 */
-function issue_api_key(int $userId, string $name, int $groupId, bool $canRead, bool $canWrite, ?string $expiresAt): array
+/**
+ * 生成 API Key 明文与入库数据。
+ *
+ * 2.8.2：$groupId 可以是单个 int，也可以是 int 数组（多选分组）。
+ * 数组时第一个写进 api_keys.group_id 作「主分组」，全部写进连接表
+ * api_key_groups。保留单 int 入参是为了不改调用方——测试、CLI、
+ * 老的第三方脚本都在按单个 id 调。
+ *
+ * 为什么不直接把数组拍平成逗号串存 group_id：那样 key_caps() 每条判定
+ * 都要 split，且「有没有 X 组权限」退化成字符串匹配，越权只差一个手指头。
+ */
+function issue_api_key(int $userId, string $name, $groupId, bool $canRead, bool $canWrite, ?string $expiresAt): array
 {
+    $gids = [];
+    foreach ((array)$groupId as $g) {
+        $g = (int)$g;
+        if ($g > 0 && !in_array($g, $gids, true)) {
+            $gids[] = $g;
+        }
+    }
+    if (!$gids) {
+        throw new RuntimeException('至少要绑定一个分组');
+    }
+    $primary = $gids[0];
+
     $raw = 'kb_' . bin2hex(random_bytes(6)) . '_' . bin2hex(random_bytes(20));
     $prefix = substr($raw, 0, 15);
     $id = insert_row('api_keys', [
@@ -112,12 +134,24 @@ function issue_api_key(int $userId, string $name, int $groupId, bool $canRead, b
         'key_prefix' => $prefix,
         'key_hash'   => key_hash($raw),
         'key_plain'  => secret_encrypt($raw),
-        'group_id'   => $groupId,
+        'group_id'   => $primary,
         'can_read'   => $canRead ? 1 : 0,
         'can_write'  => $canWrite ? 1 : 0,
         'expires_at' => $expiresAt,
         'revoked'    => 0,
         'created_at' => now_str(),
     ]);
-    return ['id' => $id, 'key' => $raw, 'prefix' => $prefix];
+
+    // 连接表是权限判定的第一来源，必须跟主分组一起写。
+    // 单分组时也写——让「连接表为空就退回 group_id」那条兜底只服务于
+    // 迁移没跑成功的老站，而不是平时就靠它。
+    foreach ($gids as $g) {
+        insert_row('api_key_groups', [
+            'key_id'     => $id,
+            'group_id'   => $g,
+            'created_at' => now_str(),
+        ]);
+    }
+
+    return ['id' => $id, 'key' => $raw, 'prefix' => $prefix, 'groups' => $gids];
 }

@@ -101,19 +101,8 @@ function api_auth(): ?array
     return [$row, $user];
 }
 
-/** Key 的有效能力：分组 + 读 + 写（与用户自身权限取交集） */
-function key_caps(array $key, array $user): array
-{
-    $gid = (int)$key['group_id'];
-    $perm = group_perm((int)$user['id'], $gid);
-    return [
-        'group_id' => $gid,
-        'read'     => (bool)(int)$key['can_read'] && $perm['read'],
-        'write'    => (bool)(int)$key['can_write'] && $perm['write'],
-        'user_id'  => (int)$user['id'],
-        'is_admin' => is_admin($user),
-    ];
-}
+// Key 能力判定（key_caps / caps_can_read / caps_can_write …）在 app/apikey.php，
+// 网页后台与 Agent 接口共用，bootstrap 统一加载。
 
 function api_entry_public(array $r): array
 {
@@ -174,16 +163,30 @@ function api_handle(): void
     $caps = key_caps($key, $user);
 
     if (($caps['read'] || $caps['write']) === false) {
-        api_fail('forbidden', '该 API Key 对应的用户已失去此分组的权限，请重新授权', 403);
+        api_fail('forbidden', '该 API Key 对应的用户已失去所绑定分组的权限，请重新授权', 403);
     }
 
     // ---- /v1/me ----
     if ($path === '/v1/me' && $method === 'GET') {
         $g = group_by_id($caps['group_id']);
+        // 2.8.2 起一把 Key 可以绑多个分组：group 保留主分组（老客户端在读），
+        // groups 是新字段，把 Key 实际能碰到的组全列出来。
+        $gl = [];
+        foreach ($caps['group_ids'] as $gid) {
+            $x = group_by_id((int)$gid);
+            if ($x) {
+                $gl[] = [
+                    'id' => (int)$x['id'], 'name' => $x['name'], 'slug' => $x['slug'],
+                    'read' => caps_can_read($caps, (int)$gid), 'write' => caps_can_write($caps, (int)$gid),
+                ];
+            }
+        }
         json_out(['ok' => true, 'data' => [
-            'user'    => ['id' => (int)$user['id'], 'username' => $user['username'], 'display_name' => $user['display_name']],
+            'user'    => ['id' => (int)$user['id'], 'username' => $user['username'],
+                          'display_name' => $user['display_name'], 'uid' => user_code($user)],
             'key'     => ['name' => $key['name'], 'prefix' => $key['key_prefix'], 'expires_at' => $key['expires_at']],
             'group'   => $g ? ['id' => (int)$g['id'], 'name' => $g['name'], 'slug' => $g['slug']] : null,
+            'groups'  => $gl,
             'scopes'  => ['read' => $caps['read'], 'write' => $caps['write']],
             'entries' => $g ? group_entry_count((int)$g['id']) : 0,
             'version' => APP_VERSION,
@@ -199,14 +202,23 @@ function api_handle(): void
 
     // ---- /v1/groups ----
     if ($path === '/v1/groups' && $method === 'GET') {
-        // 一个 Key 只对应一个分组，这里就只返回自己那一个（不给 Agent 越界的想象空间）
-        $g = group_by_id($caps['group_id']);
-        $data = $g ? [[
-            'id'    => (int)$g['id'],
-            'name'  => $g['name'],
-            'slug'  => $g['slug'],
-            'count' => group_entry_count((int)$g['id']),
-        ]] : [];
+        // 只返回这把 Key 绑定的分组（2.8.2 起可能不止一个），不列全站——
+        // 给 Agent 的能力边界就是它绑的那几个，多列一个都会引来越界尝试。
+        $data = [];
+        foreach ($caps['group_ids'] as $gid) {
+            $g = group_by_id((int)$gid);
+            if (!$g) {
+                continue;
+            }
+            $data[] = [
+                'id'    => (int)$g['id'],
+                'name'  => $g['name'],
+                'slug'  => $g['slug'],
+                'read'  => caps_can_read($caps, (int)$gid),
+                'write' => caps_can_write($caps, (int)$gid),
+                'count' => group_entry_count((int)$g['id']),
+            ];
+        }
         json_out(['ok' => true, 'data' => $data]);
     }
 
@@ -224,7 +236,15 @@ function api_handle(): void
         $offset = max(0, (int)($src['offset'] ?? get_q('offset', '0')));
         $kindRaw = (string)($src['kind'] ?? get_q('kind'));
         $kind = in_array($kindRaw, ['qa', 'doc'], true) ? $kindRaw : '';
-        $res = search_entries($q, [$caps['group_id']], $kind, $limit, $offset);
+        // 没指定 group_id 就在**全部**绑定组里搜（多选 Key 的默认行为）；
+        // 指定了就只有那一个，且必须在集合里，否则按越权拒掉——静默换成别的组
+        // 会让调用方以为「搜的是 A 组」，实际结果来自 B 组，比报错更难查。
+        $wantG = (int)($src['group_id'] ?? get_q('group_id', '0'));
+        if ($wantG > 0 && !caps_can_read($caps, $wantG)) {
+            api_fail('forbidden', '这个 Key 没有分组 #' . $wantG . ' 的读权限', 403);
+        }
+        $scope = $wantG > 0 ? [$wantG] : $caps['read_ids'];
+        $res = search_entries($q, $scope, $kind, $limit, $offset);
         $items = [];
         foreach ($res['items'] as $it) {
             $row = api_entry_public($it['entry']);
@@ -234,6 +254,7 @@ function api_handle(): void
         }
         json_out(['ok' => true, 'data' => $items, 'meta' => [
             'total' => $res['total'], 'limit' => $limit, 'offset' => $offset, 'query' => $q,
+            'groups' => $scope,
         ]]);
     }
 
@@ -245,8 +266,18 @@ function api_handle(): void
         $limit = min(100, max(1, (int)get_q('limit', '20')));
         $offset = max(0, (int)get_q('offset', '0'));
         $kind = in_array(get_q('kind'), ['qa', 'doc'], true) ? get_q('kind') : '';
-        $sql = 'SELECT * FROM ' . tbl('entries') . ' WHERE status = 1 AND group_id = ?';
-        $p = [$caps['group_id']];
+        // 同上：不指定就在全部绑定组里列，指定了必须落在集合内
+        $wantG = (int)get_q('group_id', '0');
+        if ($wantG > 0 && !caps_can_read($caps, $wantG)) {
+            api_fail('forbidden', '这个 Key 没有分组 #' . $wantG . ' 的读权限', 403);
+        }
+        $scope = $wantG > 0 ? [$wantG] : $caps['read_ids'];
+        if (!$scope) {
+            json_out(['ok' => true, 'data' => [], 'meta' => ['total' => 0, 'limit' => $limit, 'offset' => $offset]]);
+        }
+        $in = implode(',', array_fill(0, count($scope), '?'));
+        $sql = 'SELECT * FROM ' . tbl('entries') . ' WHERE status = 1 AND group_id IN (' . $in . ')';
+        $p = $scope;
         if ($kind !== '') {
             $sql .= ' AND kind = ?';
             $p[] = $kind;
@@ -254,7 +285,7 @@ function api_handle(): void
         $total = (int)val(str_replace('SELECT *', 'SELECT COUNT(*)', $sql), $p, 0);
         $rows = all($sql . ' ORDER BY updated_at DESC, id DESC LIMIT ' . $limit . ' OFFSET ' . $offset, $p);
         json_out(['ok' => true, 'data' => array_map('api_entry_public', $rows),
-            'meta' => ['total' => $total, 'limit' => $limit, 'offset' => $offset]]);
+            'meta' => ['total' => $total, 'limit' => $limit, 'offset' => $offset, 'groups' => $scope]]);
     }
 
     // ---- /v1/entries/{id} ----
@@ -268,7 +299,7 @@ function api_handle(): void
             if (!$row) {
                 api_fail('not_found', '条目不存在', 404);
             }
-            if ((int)$row['group_id'] !== $caps['group_id']) {
+            if (!caps_can_read($caps, (int)$row['group_id'])) {
                 api_fail('forbidden', '该条目不在这个 Key 的分组内', 403);
             }
             $data = api_entry_public($row);
@@ -283,8 +314,10 @@ function api_handle(): void
             if (!$row) {
                 api_fail('not_found', '条目不存在', 404);
             }
-            if ((int)$row['group_id'] !== $caps['group_id']) {
-                api_fail('forbidden', '该条目不在这个 Key 的分组内', 403);
+            // 写路径必须按**写**权限判：多选之后 Key 可能对 A 组只读、对 B 组可写，
+            // 沿用一个「能读就放行」会让它改到只读组的条目上。
+            if (!caps_can_write($caps, (int)$row['group_id'])) {
+                api_fail('forbidden', '该条目所在分组不在这把 Key 的写权限范围内', 403);
             }
             $b = api_body();
             $upd = [];
@@ -322,8 +355,8 @@ function api_handle(): void
             if (!$row) {
                 api_fail('not_found', '条目不存在', 404);
             }
-            if ((int)$row['group_id'] !== $caps['group_id']) {
-                api_fail('forbidden', '该条目不在这个 Key 的分组内', 403);
+            if (!caps_can_write($caps, (int)$row['group_id'])) {
+                api_fail('forbidden', '该条目所在分组不在这把 Key 的写权限范围内', 403);
             }
             update_row('entries', $id, ['status' => 0, 'updated_at' => now_str()]);
             q('DELETE FROM ' . tbl('entry_grams') . ' WHERE entry_id = ?', [$id]);
@@ -342,7 +375,7 @@ function api_handle(): void
         if (!$cur) {
             api_fail('not_found', '条目不存在', 404);
         }
-        if ((int)$cur['group_id'] !== $caps['group_id']) {
+        if (!caps_can_read($caps, (int)$cur['group_id'])) {
             api_fail('forbidden', '该条目不在这个 Key 的分组内', 403);
         }
         $hist = entry_versions($id);
@@ -381,8 +414,19 @@ function api_handle(): void
         }
         $since = get_q('since');
         $limit = min(500, max(1, (int)get_q('limit', '200')));
-        $sql = 'SELECT * FROM ' . tbl('entries') . ' WHERE group_id = ?';
-        $p = [$caps['group_id']];
+        // 增量拉取覆盖全部绑定组（2.8.2）。之前写死单组，多选 Key 做增量同步时
+        // 会静默漏掉其他组的改动，而且客户端看不出漏了——最难查的那类 bug。
+        $wantG = (int)get_q('group_id', '0');
+        if ($wantG > 0 && !caps_can_read($caps, $wantG)) {
+            api_fail('forbidden', '这个 Key 没有分组 #' . $wantG . ' 的读权限', 403);
+        }
+        $scope = $wantG > 0 ? [$wantG] : $caps['read_ids'];
+        if (!$scope) {
+            json_out(['ok' => true, 'data' => [], 'meta' => ['since' => $since, 'next_since' => $since, 'limit' => $limit, 'has_more' => false, 'server_time' => now_str()]]);
+        }
+        $in = implode(',', array_fill(0, count($scope), '?'));
+        $sql = 'SELECT * FROM ' . tbl('entries') . ' WHERE group_id IN (' . $in . ')';
+        $p = $scope;
         if ($since !== '') {
             $sql .= ' AND updated_at > ?';
             $p[] = $since;
@@ -393,6 +437,7 @@ function api_handle(): void
         foreach ($rows as $r) {
             $items[] = [
                 'id'          => (int)$r['id'],
+                'group_id'    => (int)$r['group_id'],
                 'kind'        => $r['kind'],
                 'title'       => $r['title'],
                 'question'    => $r['question'],
@@ -408,6 +453,7 @@ function api_handle(): void
             'next_since' => $last,
             'limit'      => $limit,
             'has_more'   => count($rows) >= $limit,
+            'groups'     => $scope,
             'server_time' => now_str(),
         ]]);
     }
@@ -421,8 +467,17 @@ function api_handle(): void
         $limit = min(500, max(1, (int)get_q('limit', '200')));
         $kindRaw = get_q('kind');
         $kind = in_array($kindRaw, ['qa', 'doc'], true) ? $kindRaw : '';
-        $sql = 'SELECT * FROM ' . tbl('entries') . ' WHERE group_id = ? AND status = 1 AND id > ?';
-        $p = [$caps['group_id'], $after];
+        $wantG = (int)get_q('group_id', '0');
+        if ($wantG > 0 && !caps_can_read($caps, $wantG)) {
+            api_fail('forbidden', '这个 Key 没有分组 #' . $wantG . ' 的读权限', 403);
+        }
+        $scope = $wantG > 0 ? [$wantG] : $caps['read_ids'];
+        if (!$scope) {
+            json_out(['ok' => true, 'data' => [], 'meta' => ['after' => $after, 'next_after' => $after, 'limit' => $limit, 'has_more' => false]]);
+        }
+        $in = implode(',', array_fill(0, count($scope), '?'));
+        $sql = 'SELECT * FROM ' . tbl('entries') . ' WHERE group_id IN (' . $in . ') AND status = 1 AND id > ?';
+        $p = array_merge($scope, [$after]);
         if ($kind !== '') {
             $sql .= ' AND kind = ?';
             $p[] = $kind;
@@ -432,7 +487,7 @@ function api_handle(): void
         $next = $rows ? (int)end($rows)['id'] : $after;
         json_out(['ok' => true, 'data' => $items, 'meta' => [
             'after' => $after, 'next_after' => $next, 'limit' => $limit,
-            'has_more' => count($rows) >= $limit,
+            'has_more' => count($rows) >= $limit, 'groups' => $scope,
         ]]);
     }
 
@@ -469,14 +524,41 @@ function api_handle(): void
                     $errors[] = ['index' => $i, 'message' => 'title/question/body 至少填一项'];
                     continue;
                 }
-                // 写到哪儿由 Key 决定，请求体里带 group_id 一律忽略（防越权）
+                /*
+                 * 写到哪儿（2.8.2）。
+                 *
+                 * 老版本是「请求体里带 group_id 一律忽略，永远写 Key 绑定的那个组」。
+                 * 多选之后这条路走不通了：一把 Key 绑了 A、B 两组，调用方必须能说
+                 * 「这条写进 B」。但能指定 ≠ 能越界，所以规则是：
+                 *
+                 *   带了 group_id 且在这把 Key 的写权限集合里 → 用这个
+                 *   带了 group_id 但不在集合里              → 整条报错，不静默改写到别的组
+                 *   没带                                    → 写到主分组
+                 *
+                 * 「不在集合里」为什么不静默退回主分组：调用方以为写进了 B 组，
+                 * 实际写进了 A 组，数据已经落库、还不报错，等于凭空多出一份脏数据。
+                 * 批量写入时尤其危险——200 条全落错组，事后要一条条挑出来。
+                 */
                 $gid = $caps['group_id'];
+                $wantGid = (int)($it['group_id'] ?? 0);
+                if ($wantGid > 0) {
+                    if (!caps_can_write($caps, $wantGid)) {
+                        $errors[] = ['index' => $i, 'message' => '这个 Key 没有分组 #' . $wantGid . ' 的写权限'];
+                        continue;
+                    }
+                    $gid = $wantGid;
+                }
 
                 if ($kind === 'doc') {
                     $did = (int)($it['id'] ?? 0);
                     if ($did > 0) {
                         $ex = one('SELECT * FROM ' . tbl('entries') . ' WHERE id = ? AND kind = ?', [$did, 'doc']);
                         if ($ex) {
+                            // 更新已有文档属于写操作，得按它**所在分组**的写权限判
+                            if (!caps_can_write($caps, (int)$ex['group_id'])) {
+                                $errors[] = ['index' => $i, 'message' => '这条文档所在分组不在这把 Key 的写权限范围内'];
+                                continue;
+                            }
                             snapshot_version($ex, (int)$user['id']);
                             update_row('entries', $did, [
                                 'title' => mb_substr($title !== '' ? $title : (string)$ex['title'], 0, 250, 'UTF-8'),
@@ -552,7 +634,7 @@ function api_handle(): void
         if (!$row) {
             api_fail('not_found', '文档不存在', 404);
         }
-        if ((int)$row['group_id'] !== $caps['group_id']) {
+        if (!caps_can_read($caps, (int)$row['group_id'])) {
             api_fail('forbidden', '该文档不在这个 Key 的分组内', 403);
         }
         $data = api_entry_public($row);
@@ -567,7 +649,7 @@ function api_handle(): void
 
     /* ---------------- 附件（1.7.0） ---------------- */
 
-    // 列表：只返回这个 Key 所属分组的文件
+    // 列表：只返回这把 Key 能读的分组里的文件（2.8.2 起可能不止一个分组）
     if ($path === '/v1/attachments' && $method === 'GET') {
         if (!$caps['read']) {
             api_fail('readonly', '该 API Key 没有读权限', 403);
@@ -575,8 +657,17 @@ function api_handle(): void
         $limit = min(100, max(1, (int)get_q('limit', '50')));
         $offset = max(0, (int)get_q('offset', '0'));
         $entryId = (int)get_q('entry_id', '0');
-        $sql = 'SELECT * FROM ' . tbl('attachments') . ' WHERE group_id = ? AND status = 1';
-        $par = [$caps['group_id']];
+        $wantG = (int)get_q('group_id', '0');
+        if ($wantG > 0 && !caps_can_read($caps, $wantG)) {
+            api_fail('forbidden', '这个 Key 没有分组 #' . $wantG . ' 的读权限', 403);
+        }
+        $scope = $wantG > 0 ? [$wantG] : $caps['read_ids'];
+        if (!$scope) {
+            json_out(['ok' => true, 'data' => [], 'meta' => ['limit' => $limit, 'offset' => $offset]]);
+        }
+        $in = implode(',', array_fill(0, count($scope), '?'));
+        $sql = 'SELECT * FROM ' . tbl('attachments') . ' WHERE group_id IN (' . $in . ') AND status = 1';
+        $par = $scope;
         if ($entryId > 0) {
             $sql .= ' AND entry_id = ?';
             $par[] = $entryId;
@@ -651,9 +742,28 @@ function api_handle(): void
 
         $ids = [];
         $errors = [];
+        // 上传落到哪个组（2.8.2）：可以在请求里指定，但必须在写权限集合内；
+        // 不指定就落主分组。指定了却没权限的整条拒绝，不静默改写——
+        // 文件写错组比条目写错组更麻烦，附件是按组授权下载的。
+        $upGid = (int)($_POST['group_id'] ?? $b['group_id'] ?? 0);
+        if ($upGid > 0 && !caps_can_write($caps, $upGid)) {
+            api_fail('forbidden', '这个 Key 没有分组 #' . $upGid . ' 的写权限', 403);
+        }
+        $targetGid = $upGid > 0 ? $upGid : (int)$caps['group_id'];
+        // 挂到某个条目上时，那个条目必须在同一个组（否则文件会被挂到别的组去）
+        if ($entryId) {
+            $pe = one('SELECT group_id FROM ' . tbl('entries') . ' WHERE id = ?', [$entryId]);
+            if (!$pe) {
+                api_fail('not_found', '要挂接的条目不存在', 404);
+            }
+            if (!caps_can_write($caps, (int)$pe['group_id'])) {
+                api_fail('forbidden', '要挂接的条目所在分组不在这把 Key 的写权限范围内', 403);
+            }
+            $targetGid = (int)$pe['group_id'];
+        }
         foreach ($items as $it) {
             try {
-                $r = file_store((int)$caps['group_id'], $entryId, $it, (int)$user['id']);
+                $r = file_store($targetGid, $entryId, $it, (int)$user['id']);
                 $ids[] = (int)$r['attachment']['id'];
             } catch (Throwable $e) {
                 $errors[] = ['name' => $it['name'] ?? '?', 'message' => $e->getMessage()];
@@ -676,7 +786,7 @@ function api_handle(): void
             api_fail('readonly', '该 API Key 没有读权限', 403);
         }
         $att = attachment_by_id((int)$m[1]);
-        if (!$att || (int)$att['group_id'] !== $caps['group_id']) {
+        if (!$att || !caps_can_read($caps, (int)$att['group_id'])) {
             api_fail('not_found', '文件不存在', 404);
         }
         $got = attachment_fetch($att);
@@ -699,7 +809,7 @@ function api_handle(): void
             api_fail('readonly', '该 API Key 没有读权限', 403);
         }
         $att = attachment_by_id((int)$m[1]);
-        if (!$att || (int)$att['group_id'] !== $caps['group_id']) {
+        if (!$att || !caps_can_read($caps, (int)$att['group_id'])) {
             api_fail('not_found', '文件不存在', 404);
         }
         json_out(['ok' => true, 'data' => [

@@ -482,7 +482,7 @@ $yuan = fn(int $cents) => number_format($cents / 100, 2);
   <form method="post" class="form">
     <?= csrf_field() ?>
     <input type="hidden" name="action" value="prompt_save">
-    <label>对话 system（只写人设与语气；「只答知识库相关」的边界由系统固定追加，覆盖不掉）
+    <label>对话 system（只写人设与语气；「先查库、不许编造」的边界由系统固定追加，覆盖不掉）
       <textarea name="prompt_chat" rows="3" placeholder="留空使用内置默认"><?= e((string)$prompts['chat']) ?></textarea>
     </label>
     <label>答案优化 system
@@ -497,7 +497,7 @@ $yuan = fn(int $cents) => number_format($cents / 100, 2);
     <div class="form-actions"><button class="btn primary" type="submit">保存提示词</button></div>
     <div class="field-hint">
       提示词改坏了会直接影响所有用户的结果，改完自己先用「AI 助手」试一次。
-      「只回答本知识库用法与用户可读的知识库内容、无关话题拒答、业务问题必须先检索」这条边界不由这里控制，
+      「先检索用户的分组、库里有就按原文答、库里没有可以给通用方向但必须标明不是库内容、不许编数字与政策」这条边界不由这里控制，
       改这里也关不掉——要放开就走源码。
     </div>
   </form>

@@ -1,4 +1,4 @@
-<?php /** @var array $rows */ ?>
+<?php /** @var array $rows @var array $bindByKey @var array $groupNames */ ?>
 <section class="page-head">
   <div>
     <h1 class="page-title">API Key 总览</h1>
@@ -26,7 +26,31 @@
             <td class="mono tiny"><?= (int)$r['id'] ?></td>
             <td><?= e($r['name']) ?><div class="mono tiny muted"><?= e($r['key_prefix']) ?>…</div></td>
             <td><?= e($r['username'] ?: '—') ?></td>
-            <td><?= e($r['group_name'] ?: '—') ?></td>
+            <td>
+              <?php
+              // 2.8.2：一把 Key 可以绑多个分组，这里全列出来（超过 4 个折叠）
+              $bind = $bindByKey[(int)$r['id']] ?? [];
+              if (!$bind) {
+                  echo '<span class="tiny muted">—</span>';
+              } else {
+                  $names = [];
+                  foreach ($bind as $gid) {
+                      $names[] = e($groupNames[$gid] ?? ('#' . $gid));
+                  }
+                  if (count($names) <= 4) {
+                      echo implode('、', $names);
+                  } else {
+                      echo implode('、', array_slice($names, 0, 4));
+                      echo '<details class="inline-more"><summary class="tiny muted">另 '
+                          . (count($names) - 4) . ' 个</summary>'
+                          . implode('、', array_slice($names, 4)) . '</details>';
+                  }
+                  if (count($names) > 1) {
+                      echo '<div class="tiny muted">共 ' . count($names) . ' 个</div>';
+                  }
+              }
+              ?>
+            </td>
             <td class="tiny"><?= (int)$r['can_read'] ? '读' : '' ?><?= (int)$r['can_read'] && (int)$r['can_write'] ? ' + ' : '' ?><?= (int)$r['can_write'] ? '写' : '' ?></td>
             <td><span class="pill <?= $state === '有效' ? 'ok' : 'off' ?>"><?= $state ?></span></td>
             <td class="tiny"><?= e($r['last_used_at'] ? human_date($r['last_used_at']) : '未使用') ?></td>

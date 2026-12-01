@@ -33,7 +33,14 @@
       <?php foreach ($rows as $r): $em = (string)($r['email'] ?? ''); ?>
         <tr>
           <td class="mono tiny"><?= (int)$r['id'] ?></td>
-          <td><strong><?= e($r['username']) ?></strong></td>
+          <td>
+            <strong><?= e($r['username']) ?></strong>
+            <?php // 2.8.2：对外用户 ID，管理员协助「把分组迁移给某人」时要按它找人 ?>
+            <?php $uc = (string)($r['uid_code'] ?? ''); ?>
+            <?php if ($uc !== ''): ?>
+              <div class="mono tiny muted"><?= e($uc) ?></div>
+            <?php endif; ?>
+          </td>
           <td><?= e($r['display_name']) ?></td>
           <td class="tiny">
             <?php if ($em === ''): ?>

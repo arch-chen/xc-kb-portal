@@ -533,7 +533,7 @@ $ep = function (string $method, string $path, string $desc, string $anchor, arra
       <p>Claude Desktop / Cursor / Cherry Studio 等 <code>mcpServers</code> 形式的配置：</p>
       <?php $cb('{
   "mcpServers": {
-    "wayfair-kb": {
+    "my-kb": {
       "type": "http",
       "url": "' . $mcp . '",
       "headers": { "Authorization": "Bearer kb_你的Key" }
@@ -724,7 +724,7 @@ while True:
       <?php $cb('curl -s -X POST "' . $api . '/ai/chat" \\
   -H "Authorization: Bearer kb_xxx" \\
   -H "Content-Type: application/json" \\
-  -d \'{"text":"Wayfair 包装容易踩哪些坑？", "model_id": 1}\''); ?>
+  -d \'{"text":"退货流程有哪些容易漏的环节？", "model_id": 1}\''); ?>
       <p class="tiny muted">MCP 也有两个对应工具：<code>kb_ai_ask</code>、<code>kb_ai_polish</code>，同样按次计费。</p>
 
       <h3>积分从哪里来</h3>

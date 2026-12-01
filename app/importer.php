@@ -3,7 +3,7 @@ declare(strict_types=1);
 
 /**
  * CSV 导入：把「问答总表」这类数据灌进某个分组。
- * 命令行（tools/import_wayfair.php）和后台页面上传都调这里。
+ * 命令行（tools/import_wayfair.php）和后台页面上传都调这里。文件名为历史命名，与行业无关。
  */
 
 /**

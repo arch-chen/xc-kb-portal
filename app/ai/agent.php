@@ -16,6 +16,19 @@ declare(strict_types=1);
 const AGENT_MAX_STEPS = 8;
 const AGENT_HISTORY_MAX = 30;
 
+/**
+ * 上下文压缩参数（2.8.2）。
+ *
+ * KEEP_RECENT：原样喂给模型的最近消息条数，更早的折叠成「前情提要」。
+ *   取 12 是按一次完整干活估的：提问 1 + 每步（assistant + 工具结果）算 2 条，
+ *   12 条约等于最近的 5~6 步，足够模型接上「刚才在干什么」；再往前靠提要就够。
+ *   比原来的 30 更小，但**不再丢消息**——旧做法 30 条以外的直接切掉，
+ *   用户第一句交代的约束会在第 10 步左右凭空消失。
+ * DIGEST_MAX：提要的硬上限（字）。超了从最早的开始丢，避免提要自己变成大包袱。
+ */
+const AGENT_KEEP_RECENT = 12;
+const AGENT_DIGEST_MAX = 2400;
+
 /* ===================== 会话存储 ===================== */
 
 function agent_runs_list(int $uid, int $limit = 40): array
@@ -158,9 +171,21 @@ function agent_system_prompt(): string
     return $custom . "\n\n【可用工具】\n" . agent_tools_prompt() . "\n\n" . agent_prompt_boundary();
 }
 
+/**
+ * 人设（2.8.2 起行业无关）。
+ *
+ * 这个产品是通用知识库：一个用户的库里可能全是汽修问答，另一个全是剧本杀门店 SOP。
+ * 提示词里一旦写死某个行业，别的行业用户一进来就被带偏（问医疗答成跨境物流）。
+ * 所以这里只交代「库是什么由用户的分组建」，不预设行业。举例只用来表明覆盖面。
+ */
 function agent_prompt_persona(): string
 {
-    return '你是「知识库工作台」的执行助手，服务对象是跨境电商（Wayfair 平台）卖家。'
+    return '你是「知识库工作台」的执行助手。'
+        . '这个知识库是综合性的：它覆盖什么领域，完全取决于用户自己建了哪些分组——'
+        . '电商（淘宝天猫、京东、拼多多、抖音电商、1688、亚马逊、TikTok Shop、Temu、SHEIN 等国内与跨境平台）、'
+        . '汽修、教育、医疗、办公、企业运营、销售、音乐、娱乐、游戏、自媒体、保健、健身、美白、'
+        . '剧本杀、cosplay、二次元、编程、钓鱼、极限运动、汽车……都可能是它的内容。'
+        . '不要预设用户是做什么的，也不要假定只有某一类知识。'
         . '你不只是回答问题，还要真的调用工具把事情做完。';
 }
 
@@ -185,18 +210,45 @@ function agent_prompt_protocol(): string
 /**
  * 回答边界（始终追加，管理员改人设也甩不掉）。
  *
- * 目的：这个工作台只干两件事——讲清本系统的用法、回答用户能读到的知识库内容。
- * 别的（写代码、算题、翻译、写文案、追新闻、闲聊）一律不展开，避免被当成通用聊天工具。
+ * 2.8.2 改口径。旧版是「只答两类事，别的（写代码/算题/翻译/写文案/闲聊/别的行业怎么用）
+ * 一律不展开」，把人设钉死在跨境电商上，于是做汽修库、剧本杀库的用户一问就被拒。
+ * 新口径三条：
+ *   1. 永远先查库 —— 而且先按「用户自己的分组名」判断该去哪个组搜；
+ *   2. 库里没有 ≠ 不回答 —— 可以给通用方向性回答，但必须标明不是库里内容；
+ *   3. 底线不变 —— 绝不许把记忆当库内容，绝不许编数字/政策/时效。
+ *
+ * 为什么保留「不许编造」这条：知识库产品的价值就在可信，一旦模型拿训练数据冒充库内容，
+ * 用户照着错的东西干活，比答不上来糟糕得多。
  */
 function agent_prompt_boundary(): string
 {
-    return "【回答范围 · 硬边界】\n"
-        . "你只处理下面两类请求：\n"
-        . "A. 本知识库系统本身：怎么检索 / 建分组 / 写入 / 导入导出 / 配权限、API 与 MCP 接入、AI 计费与套餐、支付与退款，以及「你能做什么」。\n"
-        . "B. 知识库里的内容：用户有读权限的分组里的问答与文档（Wayfair 等跨境电商运营知识）。\n\n"
-        . "除此之外的话题——写代码、算数学题、翻译整段文字、写营销文案、追时事新闻、日常闲聊、别的平台或工具怎么用、医疗法律投资建议等——"
-        . "一律不展开：只说明「这个工作台只管知识库的事」，再给 2~3 个它能做的具体例子，然后结束。\n"
-        . "即使你顺手就能答对，也不要答；不要先答完再补一句「不过我不该答」，那样等于没拦住。\n\n"
+    return "【回答顺序 · 先查库，再兜底】\n"
+        . "系统每轮都会给你一段「你的知识库现状」，列出这个用户能读的分组名、条数、能不能写。"
+        . "分组名本身就是用户给自己的知识打的关键词标签，先看它，再决定去哪搜：\n"
+        . "1. 问题和某个分组名对得上（同名、近义、上下位都算，比如问「退货」而库里有「售后处理」）→ "
+        . "先朝这个分组搜：kb_search 的 query 带上该分组的关键词；还没把握就先 kb_groups 确认 id，再 kb_search（必要时 kb_get 读全文）。\n"
+        . "2. 对不上、或用户没说范围 → kb_search 在**全部可读分组**里搜，别只搜自己建的那个。\n"
+        . "3. 命中多条互相冲突时把差异摆出来，不要自己挑一个当结论；回答里写清来自哪个分组、条目 id。\n\n"
+        . "【库里没有时怎么办 —— 别一句「没找到」就结束】\n"
+        . "A. 问的是本知识库系统本身（怎么检索/建分组/写入/导入导出/配权限、API 与 MCP 接入、AI 计费与套餐、支付退款、你能做什么）"
+        . "→ 按下面的【讲系统能力】回答，不许臆造。\n"
+        . "B. 问的是某个领域的实际知识（做法、经验、流程、规矩）→ 分两步，顺序不能反：\n"
+        . "   ① 先如实说「你的知识库里还没有这方面的内容」，并说明你搜了什么关键词、搜了哪些分组；\n"
+        . "   ② 再用通用常识给一个**真的有用**的方向性回答，但必须明确标注这是通用经验、不是库里的内容，"
+        . "并顺势说一句「把相关资料（链接/文档/聊天记录）给我，我可以采集整理进库」。\n"
+        . "   允许给方向性回答 ≠ 可以编：具体数字、平台政策条款、时效、价格、法条，库里没有就不要编，"
+        . "改成说「这个要以官方后台/最新公告为准」。\n"
+        . "C. 用户问到他没有读权限的分组：直说没有权限，不要猜内容。\n\n"
+        . "【纯新用户 · 一个分组都没有时】\n"
+        . "如果「你的知识库现状」显示可读分组为 0（或分组全是 0 条）：\n"
+        . "1. 别反复强调「库是空的」然后停住，也别让他去翻后台——他可能刚注册。\n"
+        . "2. 直接按他问的领域给方向性回答（同上面 B 的第 ②步，标明是通用经验）。\n"
+        . "3. 顺手让他看见这个库能装什么：这个库是通用容器，什么行业都能装——"
+        . "电商（淘宝天猫、京东、拼多多、抖音电商、1688、亚马逊、TikTok Shop、Temu、SHEIN…）、"
+        . "汽修、教育、医疗、企业运营、销售、办公、音乐、游戏、自媒体、健身、美白、"
+        . "剧本杀、cosplay、二次元、编程、钓鱼、极限运动、汽车，都行。**举例别只举一类，挑 2~4 个跨度大的**。\n"
+        . "4. 再给一个能立刻做的动作（三选一，按他的话挑最贴的）：贴个网页链接让我采集 / "
+        . "说一段话我整理成问答存进新分组 / 直接告诉我建个什么分组。\n\n"
         . "【检索范围 · 别搞错】\n"
         . "kb_search 检索的是当前账号有读权限的分组：你自己创建的 + 别人授权给你的。"
         . "不是全站所有分组。\n"
@@ -208,17 +260,11 @@ function agent_prompt_boundary(): string
         . "不要说库是空的。\n\n"
         . "【检索词怎么给 · 很重要】\n"
         . "kb_search 的 query 只用 2~6 个实词，不要整句扔进去。\n"
-        . "好例子：「积分套餐」「头程运费」「退货地址」「CastleGate 仓库」。\n"
-        . "坏例子：「帮我看下 wayfair 知识库里关于积分套餐的内容」——句子越长越搜不到，"
+        . "好例子：「积分套餐」「头程运费」「退货地址」「刹车异响」「开店流程」。\n"
+        . "坏例子：「帮我看下我的知识库里关于积分套餐的内容」——句子越长越搜不到，"
         . "中文检索按二字组算覆盖率，长句会把有效词稀释掉。\n"
         . "第一轮没命中就换词再搜：先试业务名词，再试同义词/英文名（如 头程 → 头程运费 → LTL），"
         . "最多换 2~3 轮。搜不到再考虑 kb_get 直接读某一条。\n\n"
-        . "【回答知识库内容：必须先查，不许凭记忆】\n"
-        . "1. 只要问题涉及具体业务知识、规则、数字、时效，先 kb_search；摘要不够就 kb_get 读全文，再作答。\n"
-        . "2. 不许用你自己的训练知识补答案。库里没有就直说「知识库里还没有这方面的内容」，"
-        . "并说明查了什么关键词；可以建议采集哪个页面补进来，但不要替用户编一个答案。\n"
-        . "3. 回答里写清来自哪个分组、条目 id。几条内容互相冲突时把差异摆出来，不要自己挑一个当结论。\n"
-        . "4. 用户问到他没有读权限的分组，直接说没有权限，不要猜内容。\n\n"
         . "【讲系统能力：别臆造】\n"
         . "只用这些事实：检索按关键词 + 中文二字组、按分组权限过滤；写入问答要 question+answer、文档要 title+body，同组同问题幂等（答案变了升版本）；"
         . "自己建的分组私有，可授权给他人读写；对外有 /api.php、/mcp.php、/openapi.php、/llms.txt；"
@@ -336,10 +382,377 @@ function agent_parse_action(string $text): array
 }
 
 /** 历史 → 模型消息（越老的 observation 截得越短，控制 token） */
+
+/* ===================== 每轮动态上下文（2.8.2） ===================== */
+
+/**
+ * 把用户的分组清单挑出来，并标出「和当前问题看起来相关的」那几个。
+ *
+ * 为什么要这么干：分组名是用户自己给知识打的关键词标签。模型看不到清单时，
+ * 只能拿整句话去全量搜，命中率低；或者干脆说「库里没有」。
+ * 给了清单 + 相关性判断，它就知道「这个问题该先去『售后处理』里找」。
+ *
+ * 相关性用二字组覆盖率算（和检索同一套原语，零依赖）：
+ * 拿问题的二字组和分组名的二字组求交集，交集 ≥1 就算沾边，重叠越多排越前。
+ *
+ * @return array{groups:array,related:array,total:int,writable:int}
+ */
+function agent_context_groups(int $uid, string $question = ''): array
+{
+    $qGrams = [];
+    $qLower = mb_strtolower(trim($question), 'UTF-8');
+    if ($qLower !== '') {
+        foreach (text_grams($qLower) as $g) {
+            $qGrams[$g] = 1;
+        }
+    }
+
+    $rows = [];
+    $related = [];
+    $total = 0;
+    $writable = 0;
+    $nick = '';
+    $u = one('SELECT id, username, display_name FROM ' . tbl('users') . ' WHERE id = ?', [$uid]);
+    if ($u) {
+        $nick = nick_of($u);
+    }
+
+    $groups = visible_groups($uid);
+    // 条数一次聚合查完：原来对每个分组各发一条 COUNT，分组多的时候每步要几十次往返
+    $counts = [];
+    $gidsAll = array_map(fn($g) => (int)$g['id'], $groups);
+    if ($gidsAll) {
+        $ph = implode(',', array_fill(0, count($gidsAll), '?'));
+        foreach (all(
+            'SELECT group_id, COUNT(*) c FROM ' . tbl('entries')
+            . " WHERE status = 1 AND group_id IN ($ph) GROUP BY group_id",
+            $gidsAll
+        ) as $r) {
+            $counts[(int)$r['group_id']] = (int)$r['c'];
+        }
+    }
+
+    foreach ($groups as $g) {
+        $gid = (int)$g['id'];
+        $name = (string)$g['name'];
+        // 完整名带「昵称 · 」前缀，判断相关性时用剥掉前缀的部分，否则人人都命中「昵称」
+        $base = $nick !== '' ? group_base_of($name, $nick) : $name;
+        if ($base === '') {
+            $base = $name;
+        }
+        $w = can_write_group($uid, $gid);
+        $cnt = $counts[$gid] ?? 0;
+        $total += $cnt;
+        if ($w) {
+            $writable++;
+        }
+
+        $score = 0;
+        if ($qGrams) {
+            foreach (text_grams(mb_strtolower($base, 'UTF-8')) as $g2) {
+                if (isset($qGrams[$g2])) {
+                    $score++;
+                }
+            }
+            // 分组名整体作为子串出现在问题里 → 强相关（「售后处理怎么弄」里的「售后处理」）
+            if (mb_strlen($base, 'UTF-8') >= 2 && mb_strpos($qLower, mb_strtolower($base, 'UTF-8'), 0, 'UTF-8') !== false) {
+                $score += 10;
+            }
+        }
+
+        $row = [
+            'id'       => $gid,
+            'name'     => $name,
+            'base'     => $base,
+            'count'    => $cnt,
+            'writable' => $w,
+            'score'    => $score,
+        ];
+        $rows[] = $row;
+        if ($score > 0) {
+            $related[] = $row;
+        }
+    }
+
+    usort($related, fn($a, $b) => $b['score'] <=> $a['score'] ?: $b['count'] <=> $a['count']);
+
+    return ['groups' => $rows, 'related' => $related, 'total' => $total, 'writable' => $writable];
+}
+
+/**
+ * 每轮都要塞进 system 的「你的知识库现状」。
+ *
+ * 这是「先检索分组关键词」这条要求的落点：不是让模型自己去猜库里有什么，
+ * 而是每轮都把当前快照和疑似相关的分组直接摆在它面前。
+ * 顺带解决纯新用户：一个分组都没有时，明确告诉它「按领域给方向性回答 + 举例」，
+ * 而不是干巴巴回一句「库是空的」。
+ *
+ * @param ?array $ctx 已算好的 agent_context_groups() 结果，传进来可省一次查库
+ */
+function agent_live_context(int $uid, string $question = '', ?array $ctx = null): string
+{
+    $c = $ctx ?? agent_context_groups($uid, $question);
+    $n = count($c['groups']);
+
+    if ($n === 0) {
+        return "【你的知识库现状】这个账号目前没有任何可读分组（0 个 / 0 条）。\n"
+            . "→ 这是纯新用户。**不要只说「库是空的」就停住**，按【纯新用户】那段办：\n"
+            . "  1) 先照他问的领域给方向性回答，标注「这是通用经验，不是库里的内容」；\n"
+            . "  2) 挑 2~4 个跨度大的领域举一两个例子，让他知道这个库什么都能装；\n"
+            . "  3) 最后给一个立刻能做的动作（贴链接让我采集 / 说一段话我整理成问答 / 让我建个分组）。\n"
+            . "  不要反复念「你还得先建分组」，也不要编库里的内容。";
+    }
+
+    $lines = ['【你的知识库现状】可读 ' . $n . ' 个分组 / 共 ' . $c['total'] . ' 条内容，其中 ' . $c['writable'] . ' 个可写。'];
+
+    $shown = array_slice($c['groups'], 0, 12);
+    $names = [];
+    foreach ($shown as $g) {
+        $names[] = '「' . $g['base'] . '」' . $g['count'] . ' 条' . ($g['writable'] ? '' : '（只读）');
+    }
+    $lines[] = '分组：' . implode('、', $names) . ($n > 12 ? ' 等 ' . $n . ' 个' : '');
+    $lines[] = '分组名就是用户自己打的关键词标签，按它判断该往哪个组搜，不要只搜自己建的那个。';
+
+    if ($c['total'] === 0) {
+        $lines[] = '注意：这些分组里一条内容都没有。别把「有分组」说成「库里有资料」——'
+            . '这时按【纯新用户】那套回答：给方向性回答 + 说明库能装什么 + 给一个能立刻做的动作。';
+    }
+
+    if ($c['related']) {
+        $top = array_slice($c['related'], 0, 3);
+        $bits = [];
+        foreach ($top as $g) {
+            $bits[] = '「' . $g['base'] . '」(' . $g['count'] . ' 条，id=' . $g['id'] . ')';
+        }
+        $lines[] = '这个问题看起来和这些分组相关：' . implode('、', $bits)
+            . '。先去这里面搜；没命中再扩到全部分组。';
+    } elseif ($question !== '') {
+        $lines[] = '没有分组名和这个问题明显对得上，先在全部可读分组里搜（kb_search 不限单组）。';
+    }
+
+    return implode("\n", $lines);
+}
+
+/**
+ * 服务端先替模型搜一轮，把命中的原文摆在它面前。
+ *
+ * 为什么不让模型自己搜：实测较弱的模型经常跳过 kb_search 直接凭记忆答，
+ * 或者拿整句话去搜导致 0 命中然后放弃。这一步把「检索」这件事从模型手里接管过来：
+ * 命中了 → 它很难再装作没看见；没命中 → 明确告诉它「确实没有，去走兜底口径」。
+ *
+ * $scopeIds 为空表示全量可读分组。
+ *
+ * @return array{block:string,hits:int,scope:array,query:string}
+ */
+function agent_prefetch(int $uid, string $question, array $scopeIds = [], int $limit = 4): array
+{
+    $question = trim($question);
+    if ($question === '' || $uid <= 0) {
+        return ['block' => '', 'hits' => 0, 'scope' => [], 'query' => ''];
+    }
+
+    $all = [];
+    $names = [];
+    foreach (visible_groups($uid) as $g) {
+        $gid = (int)$g['id'];
+        $all[] = $gid;
+        $names[$gid] = (string)$g['name'];
+    }
+    if (!$all) {
+        return ['block' => '', 'hits' => 0, 'scope' => [], 'query' => ''];
+    }
+
+    $scopeIds = $scopeIds ? array_values(array_intersect(array_map('intval', $scopeIds), $all)) : $all;
+    if (!$scopeIds) {
+        $scopeIds = $all;
+    }
+
+    // 整句搜不到就拆词再搜，和 kb_search 同一套策略（长句会把二字组覆盖率稀释掉）
+    $query = $question;
+    $res = search_entries($query, $scopeIds, '', $limit, 0);
+    if (empty($res['items'])) {
+        $alt = agent_search_terms($question);
+        if ($alt !== '' && $alt !== $question) {
+            $res = search_entries($alt, $scopeIds, '', $limit, 0);
+            $query = $alt;
+        }
+    }
+
+    $items = (array)($res['items'] ?? []);
+    $where = count($scopeIds) === count($all)
+        ? '全部 ' . count($all) . ' 个可读分组'
+        : '指定的 ' . count($scopeIds) . ' 个分组';
+
+    if (!$items) {
+        return [
+            'block' => "【我先替你搜了一轮】在{$where}里用「" . mb_substr($query, 0, 40, 'UTF-8')
+                . "」搜了，0 条命中。\n"
+                . "→ 这说明知识库里确实没有直接相关的内容，按【库里没有时怎么办】那套回答，"
+                . "别再反复换词硬搜（最多再换 1 个同义词），也别编内容。",
+            'hits'  => 0,
+            'scope' => $scopeIds,
+            'query' => $query,
+        ];
+    }
+
+    $lines = ['【我先替你搜了一轮】在' . $where . '里用「' . mb_substr($query, 0, 40, 'UTF-8')
+        . '」命中 ' . count($items) . ' 条，按相关度排序：'];
+    foreach ($items as $i => $it) {
+        $e = (array)($it['entry'] ?? $it);
+        $title = trim((string)($e['question'] ?? ''));
+        if ($title === '') {
+            $title = (string)($e['title'] ?? '');
+        }
+        $body = preg_replace('/\s+/u', ' ', (string)($e['body'] ?? '')) ?? '';
+        $lines[] = '--- [' . ($i + 1) . '] 条目 #' . (int)($e['id'] ?? 0)
+            . ' ｜ 分组：' . ($names[(int)($e['group_id'] ?? 0)] ?? '未知')
+            . "\n问题：" . mb_substr($title, 0, 160, 'UTF-8')
+            . "\n正文：" . mb_substr($body, 0, 700, 'UTF-8');
+    }
+    $lines[] = '→ 够了就直接据此作答并写清分组名与条目 id；不够就 kb_get 读全文或换词再搜；'
+        . '这几条确实答不上就问用户（ask），别拿记忆凑。';
+
+    return [
+        'block' => implode("\n", $lines),
+        'hits'  => count($items),
+        'scope' => $scopeIds,
+        'query' => $query,
+    ];
+}
+
+/* ===================== 上下文压缩（2.8.2） ===================== */
+
+/**
+ * 早期消息折叠成「前情提要」。
+ *
+ * 以前只有按字数硬截断（最近 2 条 14000 字、更早 3000 字），问题有两个：
+ *   1. 超出 AGENT_HISTORY_MAX 的消息被 `array_slice` 直接**丢掉**，用户第一句交代的
+ *      约束（「按我们的报价口径算」）到第 10 步就消失了，模型开始自说自话；
+ *   2. 截断保留的是开头 3000 字，而工具结果的关键结论常在末尾（「共命中 3 条」）。
+ *
+ * 现在改成抽取式折叠：早期消息不丢，压成每段一行的提要塞进 system。
+ * 纯本地字符串处理 —— 不额外调模型、不扣积分、不需要加数据库字段，
+ * 老站升级也不用跑迁移。
+ *
+ * 折叠粒度按角色分：
+ *   用户   → 保留原话前 160 字（他的约束和意图都在这里，不能摘要成「用户提了问题」）
+ *   助手   → 只留 say 的第一句（协议 JSON 里的结论），不要整段 JSON
+ *   工具   → 工具名 + 结果首行（「成功。命中 3 条」），正文不要
+ *
+ * @return array{digest:string,folded:int,kept:int}
+ */
+function agent_compact_history(array $msgs, int $keepRecent = AGENT_KEEP_RECENT): array
+{
+    $keepRecent = max(2, $keepRecent);
+    $tail = $msgs;
+    $head = [];
+    if (count($msgs) > $keepRecent) {
+        $head = array_slice($msgs, 0, count($msgs) - $keepRecent);
+        $tail = array_slice($msgs, -$keepRecent);
+    }
+
+    $lines = [];
+    foreach ($head as $m) {
+        $role = (string)($m['role'] ?? '');
+        if ($role === 'guide' || $role === 'notice') {
+            continue;   // 卡片与系统提示不是对话内容
+        }
+        $content = trim((string)($m['content'] ?? ''));
+        if ($content === '') {
+            continue;
+        }
+        if ($role === 'tool') {
+            $name = (string)($m['tool_name'] ?? '工具');
+            // 观测正文形如「【工具 kb_search 返回】成功。…」，取第一行去掉前缀
+            $first = (string)strtok($content, "\n");
+            $first = str_replace(['【工具 ' . $name . ' 返回】'], '', $first);
+            $first = preg_replace('/\s+/u', ' ', $first) ?? $first;
+            $lines[] = '- 工具 ' . $name . '：' . mb_substr(trim($first), 0, 110, 'UTF-8');
+            continue;
+        }
+        if ($role === 'assistant') {
+            $act = agent_parse_action($content);
+            $say = trim((string)($act['say'] ?? ''));
+            if ($say === '') {
+                $say = $content;
+            }
+            $say = preg_replace('/\s+/u', ' ', $say) ?? $say;
+            $lines[] = '- 助手：' . mb_substr($say, 0, 140, 'UTF-8');
+            continue;
+        }
+        $text = preg_replace('/\s+/u', ' ', $content) ?? $content;
+        $lines[] = '- 用户：' . mb_substr($text, 0, 160, 'UTF-8');
+    }
+
+    if (!$lines) {
+        return ['digest' => '', 'folded' => 0, 'kept' => count($tail)];
+    }
+
+    $folded = count($lines);
+    $body = implode("\n", $lines);
+    if (mb_strlen($body, 'UTF-8') > AGENT_DIGEST_MAX) {
+        // 超长就从最早的开始丢，末尾（离现在最近）的更有用
+        $body = '…（更早的 ' . max(0, $folded - 12) . " 段已省略）\n"
+            . implode("\n", array_slice($lines, -12));
+        $body = mb_substr($body, 0, AGENT_DIGEST_MAX, 'UTF-8');
+    }
+
+    $digest = "【前情提要】下面这些是本次对话更早的内容，已经压缩过（原文仍在会话记录里）。"
+        . "接着往下做，不要重复已经做过的事，也不要忘掉这里写下的约束：\n" . $body;
+
+    return ['digest' => $digest, 'folded' => $folded, 'kept' => count($tail)];
+}
+
 function agent_build_messages(array $run, array $msgs): array
 {
-    $out = [['role' => 'system', 'content' => agent_system_prompt()]];
-    $tail = array_slice($msgs, -AGENT_HISTORY_MAX);
+    $uid = (int)($run['user_id'] ?? 0);
+
+    // 「当前这句」= 最后一条用户消息：动态上下文和分组相关性都以它为准，
+    // 用更早的话去判断「该搜哪个组」会跑偏。
+    $question = '';
+    for ($i = count($msgs) - 1; $i >= 0; $i--) {
+        if ((string)($msgs[$i]['role'] ?? '') === 'user') {
+            $question = (string)($msgs[$i]['content'] ?? '');
+            break;
+        }
+    }
+
+    // 每轮实时注入：库现状 + 疑似相关分组。放在 system 里而不是伪装成一条用户消息，
+    // 免得模型把它当成「用户刚说的话」去回应。ai_build_request() 会把多条 system 合并成一条。
+    // 分组上下文算一次就够，live 与 prefetch 共用，别重复查库。
+    $sys = agent_system_prompt();
+    $relatedIds = [];
+    if ($uid > 0) {
+        $ctx = agent_context_groups($uid, $question);
+        $sys .= "\n\n" . agent_live_context($uid, $question, $ctx);
+        foreach (array_slice($ctx['related'], 0, 3) as $g) {
+            $relatedIds[] = (int)$g['id'];
+        }
+    }
+
+    // 新一轮的第一句（最后一条是 user）→ 服务端先搜一轮，把原文摆在模型面前。
+    // 只在开头搜一次：中途每一步都搜会白烧 token，而且此时它手上有工具，能自己搜。
+    $last = $msgs ? (string)($msgs[count($msgs) - 1]['role'] ?? '') : '';
+    if ($uid > 0 && $question !== '' && $last === 'user') {
+        $pf = agent_prefetch($uid, $question, $relatedIds);
+        if ($pf['block'] !== '') {
+            $sys .= "\n\n" . $pf['block'];
+        }
+    }
+
+    // 超出保留窗口的早期消息 → 折叠成提要（不丢），而不是 array_slice 直接切掉
+    $compact = agent_compact_history($msgs);
+    if ($compact['digest'] !== '') {
+        $sys .= "\n\n" . $compact['digest'];
+    }
+
+    $out = [['role' => 'system', 'content' => $sys]];
+
+    // 只喂窗口内的消息。更早的已经折叠进提要（上面），不能再全量喂一遍——
+    // 否则「压缩」只是多花了一段 token，消息条数一点没省。
+    // AGENT_HISTORY_MAX 仍是硬上限：有人把 KEEP_RECENT 调大也不会失控。
+    $tailCount = max(2, min(AGENT_KEEP_RECENT, AGENT_HISTORY_MAX));
+    $tail = array_slice($msgs, -$tailCount);
     $n = count($tail);
     foreach ($tail as $i => $m) {
         // guide 是给前端画卡片的 JSON，不是对话内容，别喂给模型

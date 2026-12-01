@@ -70,6 +70,47 @@ $backUrl = $inAdmin ? u('admin_content', ['gid' => $group['id']]) : u('g', ['slu
     <?php endif; ?>
   </section>
 
+  <?php
+  /*
+   * 外链视频（2.8.2）。
+   *
+   * 新建条目时还没有 id，视频没法立刻挂上去，所以这里只做「提示 + 先把链接
+   * 一起提交」，由 entry_edit_run() 在拿到新 id 之后补写（见那边的注释）。
+   * 编辑已有条目时把已挂的视频列出来，可以在查看页逐条移除。
+   */
+  $entryVideos = $e ? videos_of_entry((int)$e['id']) : [];
+  ?>
+  <section class="panel">
+    <h2 class="panel-title">外链视频 <span class="muted">可选</span></h2>
+    <p class="hint">支持哔哩哔哩、YouTube、腾讯视频、优酷、抖音的链接，会直接内嵌播放；
+      其他网站的链接只能存成一个跳转链接。b23.tv 这类短链请先点开复制真实地址。</p>
+
+    <?php if ($entryVideos): ?>
+      <div class="video-mini">
+        <?php foreach ($entryVideos as $v): ?>
+          <div class="video-mini-row">
+            <span class="tag"><?= e($v['provider_name'] ?: '外链') ?></span>
+            <span class="video-mini-title"><?= e($v['title'] !== '' ? $v['title'] : $v['url']) ?></span>
+            <label class="check tiny">
+              <input type="checkbox" name="video_del[]" value="<?= (int)$v['id'] ?>"> 移除
+            </label>
+          </div>
+        <?php endforeach; ?>
+      </div>
+      <div class="hint">勾「移除」再点保存，就会把这条视频从内容上摘掉（不会删原平台的视频）。</div>
+    <?php endif; ?>
+
+    <div class="video-add">
+      <label>新增视频链接
+        <input type="url" name="video_url" placeholder="https://www.bilibili.com/video/BV…">
+      </label>
+      <label>标题（可留空）
+        <input type="text" name="video_title" placeholder="例如：开店流程实操演示" maxlength="120">
+      </label>
+    </div>
+    <div class="hint">一次加一个；要加多个，保存后再回来加下一个。</div>
+  </section>
+
   <div class="form-actions sticky">
     <button class="btn primary" type="submit">保存</button>
     <a class="btn" href="<?= e($backUrl) ?>">返回列表</a>

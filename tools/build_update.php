@@ -131,13 +131,28 @@ foreach ($include as $item) {
     }
 }
 
-// 迁移文件（只打比 from 新的）
+/*
+ * 迁移文件：只打 `from < v <= version` 的。
+ *
+ * 上界 version 不能省。踩过（2026-12-02 做 2.8.2）：
+ * `_test/t_rev270.php` 会拿**当前源码树**打一个 `--version=2.7.0 --from=2.6.5`
+ * 的包，用来做「旧版本升级」的反向验证。源码树里此时已经有 `migrations/2.8.2.php`，
+ * 而条件只写了 `> from`，于是 2.8.2 的迁移被打进了一个自称 2.7.0 的包。
+ *
+ * 后果比看起来严重：那个包升到站上会建出 api_key_groups / entry_videos 两张
+ * 2.8.2 才有的表，而 `settings` 里只标了「2.7.0 已迁移」——下次真升到 2.8.2 时，
+ * 迁移看到的是「这两张表已经存在」，一旦哪个站点在中间被手动改过，问题会被
+ * 埋到很久以后才炸。而且它让 t_upgrade270 的「只多了一张表」断言变红，
+ * 报错方向完全指错（看着像 2.7.0 多加表，实际是打包脚本越界）。
+ *
+ * 加个上界就干净了：包里的迁移永远不可能超过它自称的版本。
+ */
 $migDir = $root . '/migrations';
 $migAdded = 0;
 if (is_dir($migDir)) {
     foreach (glob($migDir . '/*.php') ?: [] as $mig) {
         $v = basename($mig, '.php');
-        if (version_compare($v, $from, '>')) {
+        if (version_compare($v, $from, '>') && version_compare($v, $version, '<=')) {
             $zip->addFile($mig, 'migrations/' . basename($mig));
             $migAdded++;
         }

@@ -288,5 +288,14 @@ $link = fn(array $extra = []) => u('g', array_merge(['slug' => $gSlug, 'kind' =>
       <a class="btn" href="<?= e(u('account')) ?>">改我的昵称</a>
     </div>
   </form>
+
+  <hr class="panel-sep">
+
+  <h2 class="panel-title">复制 / 迁移</h2>
+  <p class="hint">把这个分组的整套内容复制一份给自己拆着用，或者迁移给另一个用户交接。
+    条目、历史版本、文档关联、附件、外链视频都会一起过去。</p>
+  <div class="form-actions">
+    <a class="btn" href="<?= e(u('group_copy', ['id' => $group['id']])) ?>">复制或迁移这个分组</a>
+  </div>
 </section>
 <?php endif; ?>

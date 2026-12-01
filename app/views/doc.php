@@ -61,5 +61,10 @@ $inAdmin = $inAdmin ?? false;
     <?php if (!$items): ?>
       <div class="empty">这篇文档还没有关联问答，编辑时可以勾选要收录的问答。</div>
     <?php endif; ?>
+
+    <?php
+    // 外链视频（2.8.2），与问答页同一个片段，渲染规则只有一份
+    require BASE_PATH . '/app/views/_videos.php';
+    ?>
   </article>
 </div>

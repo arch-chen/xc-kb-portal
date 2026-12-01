@@ -148,6 +148,15 @@ function create_user(string $username, string $password, string $displayName, st
         'status'        => 1,
         'created_at'    => now_str(),
     ]);
+    /*
+     * 立刻签一个对外唯一 ID（2.8.2）。
+     *
+     * 不能等「有人要转东西给他」时才补：分组复制/迁移要靠这个 ID 找人，
+     * 而那时他可能不在线、也没有任何页面会触发补签。注册时签一次是成本最低的
+     * 时机——user_code() 虽然有兜底补签，但兜底只在「读到这个用户」时才跑，
+     * 后台用户列表是按 id 批量取行、不逐行过 user_code()，漏的那批会一直空着。
+     */
+    uid_code_issue($id);
     return $id;
 }
 

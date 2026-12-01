@@ -4,7 +4,9 @@ declare(strict_types=1);
 /**
  * 命令行导入（服务器有 SSH/终端时用；没有就用后台的「导入数据」页面）：
  *
- *   php tools/import_wayfair.php --csv=/path/问答总表.csv --group=跨境电商 --user=wayfair
+ *   php tools/import_wayfair.php --csv=/path/问答总表.csv --group=导入数据 --user=alice
+ *
+ * 文件名沿用历史命名，内容与行业无关：任何行业的 CSV 都能导。
  */
 
 if (PHP_SAPI !== 'cli') {
@@ -20,9 +22,9 @@ foreach (array_slice($argv, 1) as $a) {
 
 $root = dirname(__DIR__);
 $csv = $args['csv'] ?? ($root . '/data/wayfair-qa.csv');
-$groupName = $args['group'] ?? '跨境电商';
-$username = $args['user'] ?? 'wayfair';
-$source = $args['source'] ?? '微信群 · Wayfair破浪远洋3群';
+$groupName = $args['group'] ?? '导入数据';
+$username = $args['user'] ?? 'admin';
+$source = $args['source'] ?? '内置示例数据';
 
 if (!is_file($csv)) {
     fwrite(STDERR, "找不到 CSV：{$csv}\n");

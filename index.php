@@ -39,7 +39,12 @@ $routes = [
     'key_reveal'   => 'ctrl_key_reveal',
     'group_new'    => 'ctrl_group_new',
     'group_rename' => 'ctrl_group_rename',
+    // 分组复制 / 迁移给另一个用户（2.8.2）
+    'group_copy'   => 'ctrl_group_copy',
+    'group_transfer' => 'ctrl_group_copy',
     'entry_edit'   => 'ctrl_entry_edit',
+    // 外链视频增删（2.8.2）
+    'video_delete' => 'ctrl_video_delete',
     'admin'        => 'ctrl_admin',
     'admin_users'  => 'ctrl_admin_users',
     'admin_groups' => 'ctrl_admin_groups',
@@ -72,7 +77,7 @@ $routes = [
     'branding'     => 'ctrl_branding',
 ];
 
-// 兼容 /g/wayfair、/entry/12 这类伪静态地址（.htaccess 会传 r 参数）
+// 兼容 /g/my-group、/entry/12 这类伪静态地址（.htaccess 会传 r 参数）
 if ($route === '' && !empty($_GET['p'])) {
     $parts = explode('/', trim((string)$_GET['p'], '/'));
     $route = $parts[0] ?? '';

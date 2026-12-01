@@ -1509,3 +1509,71 @@ MCP 是同一批能力的工具化版本，共 13 个：`kb_sys_overview`、`kb_
 
 MCP 用 200 是对的：协议层错误走 `error` 对象，用 HTTP 状态码表达会让客户端当成传输失败去重试。
 排查时别只看状态码，要看 body。
+
+---
+
+## 22. 2.8.2 上线检查（多分组 Key / 外链视频 / 用户 ID / 分组搬运）
+
+这一版**需要迁移**（新建 `api_key_groups`、`entry_videos`，给 `users` 加 `uid_code` 并回填）。
+从 2.6.5 及以后都能直接升，跳版会被 `min_version` 链式拒掉。
+
+### 22.1 升完必须自己验的四件事
+
+后台升级完只会告诉你「迁移已执行」，下面这四条是它验不到的：
+
+```bash
+# ① 老 Key 还能用（最高优先级：升级不该让线上自动化断）
+#    拿一把 2.8.1 之前建的 Key，打一次 /v1/me，应该 200 且能看到 group。
+curl -s -H "Authorization: Bearer $OLD_KEY" "https://你的域名/api.php?path=/v1/me"
+
+# ② 连接表回填了
+#    SQLite：sqlite3 storage/kb.sqlite "SELECT COUNT(*) FROM api_key_groups;"
+#    MySQL ：SELECT COUNT(*) FROM api_key_groups;
+#    这个数应该 >= 「绑了分组的 Key 数量」。为 0 说明回填没跑，
+#    此时功能仍可用（key_group_ids() 会退回 api_keys.group_id），但新 Key 的多选存不下来。
+```
+
+③ 随便打开一个用户详情，看有没有「用户 ID」（`u_` + 10 位）。
+④ 分组设置页里应该有「复制 / 迁移」入口，点进去能看到自己的 ID。
+
+### 22.2 回填失败会怎样，以及为什么不用慌
+
+`migrations/2.8.2.php` 的回填是 `INSERT ... SELECT` + 唯一索引挡重复。
+MySQL 5.x 在某些情况下建唯一索引会失败（表里已有脏数据），脚本会 catch 住退化成
+逐行 `SELECT COUNT(*)` + `INSERT`。
+
+万一整段回填都没成功，**功能不会挂**：`key_group_ids()` 的第一条路是连接表，
+连接表空就退回 `api_keys.group_id`——也就是 2.8.1 的行为。代价是「新建的多选 Key
+在旧数据里看不出来」，而不是「Agent 集体失联」。
+
+这个兜底是**故意的**，别在优化时把它删掉当成冗余分支。
+
+### 22.3 外链视频的线上验证
+
+随便找一条问答，在编辑页填一个 B 站播放页地址保存，然后在条目页确认：
+
+- 出现播放器（不是一张空白块）
+- 浏览器 F12 → Elements → 找 `iframe`，`src` 应该是 `https://player.bilibili.com/...`，
+  **不应该是你粘进去的那个地址**
+- 再填一个 `https://example.com/xxx`，保存后应该只出现一行链接、没有播放器
+
+第二条是最重要的：如果你的站点是通过 CDN 反代访问、并且改过 CSP，
+`frame-src` 必须放行这几个播放器域名，否则表现为「播放器区域一片空白」。
+
+```
+Content-Security-Policy: frame-src 'self' https://player.bilibili.com https://www.youtube-nocookie.com https://v.qq.com https://player.youku.com https://open.douyin.com;
+```
+
+### 22.4 分组迁移的注意事项
+
+- 迁移**不删源分组**，只清空内容并在说明里记去向。所以迁移完后台还会看到那个空组——
+  这是设计如此，别手动去删：绑在这个组上的 API Key、成员关系都还指着它。
+- 附件是**共享**的（两边记录指向同一份存储对象）。所以迁移后删源组附件，
+  不会影响新组里的同名文件——`attachment_delete()` 里有「同 object_key 是否还有其他行引用」的判断。
+- 接收方必须**已经存在**且有用户 ID。填错了会提示「找不到这个用户 ID」。
+
+### 22.5 这一版顺手修的打包脚本缺口
+
+`tools/build_update.php` 打迁移时原来只有下界，会把「比目标版本还新」的迁移也打进去。
+表现是：拿当前源码树打一个旧版本的包做升级测试时，旧版本的包会带上新版本的建表语句。
+现在条件是 `> from && <= version`。自己写发版脚本时注意这个上界。

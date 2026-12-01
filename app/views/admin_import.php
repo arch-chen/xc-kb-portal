@@ -27,14 +27,17 @@
 
 <div class="two-col">
   <section class="panel">
-    <h2 class="panel-title">方式一：用内置的 Wayfair 数据</h2>
+    <h2 class="panel-title">方式一：用内置示例数据</h2>
     <?php if ($builtin): ?>
-      <p class="muted tiny">检测到 <code>data/wayfair-qa.csv</code>（约 <?= e((string)$builtinSize) ?> MB，1800+ 条问答）。</p>
+      <p class="muted tiny">
+        检测到 <code>data/wayfair-qa.csv</code>（约 <?= e((string)$builtinSize) ?> MB，1800+ 条问答）。
+        这只是随包附带的一份样例数据，用来快速试跑；你自己的数据走下面「方式二」上传。
+      </p>
       <form method="post" action="<?= e(u('admin_import')) ?>" class="form">
         <?= csrf_field() ?>
         <input type="hidden" name="mode" value="builtin">
         <label>导入到分组
-          <input type="text" name="group_name" value="跨境电商" list="groupNames">
+          <input type="text" name="group_name" value="示例数据" list="groupNames">
           <datalist id="groupNames">
             <?php foreach ($groups as $g): ?><option value="<?= e($g['name']) ?>"><?php endforeach; ?>
           </datalist>
@@ -47,14 +50,14 @@
           </select>
         </label>
         <label>来源标注
-          <input type="text" name="source" value="微信群 · Wayfair破浪远洋3群">
+          <input type="text" name="source" value="内置示例数据">
         </label>
         <button class="btn primary" type="submit" onclick="return confirm('开始导入？已有问题会自动跳过。')">开始导入</button>
       </form>
     <?php else: ?>
       <div class="empty">
         没有内置数据。<br>
-        <span class="empty-hint">把 CSV 放到 <code>data/wayfair-qa.csv</code>，或用右边的上传方式。</span>
+        <span class="empty-hint">把任意 CSV 放到 <code>data/wayfair-qa.csv</code>，或用右边的上传方式。文件名固定是这个（程序按它找），内容不限行业。</span>
       </div>
     <?php endif; ?>
   </section>
@@ -72,7 +75,7 @@
         也认 <code>question</code>/<code>answer</code>/<code>book</code>。没有「分册」列时全部归到「其他」。
       </div>
       <label>导入到分组
-        <input type="text" name="group_name" value="跨境电商" list="groupNames2">
+        <input type="text" name="group_name" value="导入数据" list="groupNames2">
         <datalist id="groupNames2">
           <?php foreach ($groups as $g): ?><option value="<?= e($g['name']) ?>"><?php endforeach; ?>
         </datalist>

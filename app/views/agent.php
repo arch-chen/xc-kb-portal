@@ -81,13 +81,13 @@ $GLOBALS['agent_run_id'] = $runId;
       <span class="tiny muted" id="agTipScope">
         检索范围：你能读的 <b><?= (int)$scope['read'] ?></b> 个分组（自己建的 + 别人授权的），其中 <b><?= (int)$scope['write'] ?></b> 个可写。
         <?php if ($isAdmin): ?>当前是管理员账号，但这个页面和普通用户同权，全站内容请从「管理后台 → 内容」查看。<?php endif; ?>
-        只答「本知识库怎么用」和「你能读到的库内容」，其他话题直接拒绝；单轮最多 <?= (int)$maxSteps ?> 步，每步一次模型调用。
+        会先按你的分组名找到该查哪个组，再在组里检索；库里没有的，我给通用方向并说明不是库内容。单轮最多 <?= (int)$maxSteps ?> 步，每步一次模型调用。
       </span>
       <span class="tiny ag-tip-run" id="agTipRun" hidden></span>
     </div>
 
     <form class="agent-form" id="agForm" autocomplete="off">
-      <textarea id="agText" rows="2" placeholder="比如说：把这个页面的内容采集回来，整理成问答，存进新建的分组「Wayfair 包装要求」https://…"></textarea>
+      <textarea id="agText" rows="2" placeholder="比如说：把这个页面的内容采集回来，整理成问答，存进新建的分组「售后处理规范」https://…"></textarea>
       <div class="agent-form-bar">
         <span class="tiny muted">Ctrl / ⌘ + Enter 发送</span>
         <button type="submit" class="btn primary" id="agSend">发送</button>
@@ -109,7 +109,7 @@ $GLOBALS['agent_run_id'] = $runId;
     '你会做什么？能操作知识库的哪些功能？',
     '把这个页面采集回来，整理成问答存进新建的分组 https://',
     '搜一下知识库里关于「退货」的条目，整理成一份清单',
-    '新建分组「Wayfair 包装要求」，把下面这段整理成问答存进去：'
+    '新建分组「售后处理规范」，把下面这段整理成问答存进去：'
   ];
 
   function $(s, r) { return (r || document).querySelector(s); }

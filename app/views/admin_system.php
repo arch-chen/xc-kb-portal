@@ -215,7 +215,7 @@ $nginxFull = nginx_snippet();
 
     <label><?= field_label('站点简介', '一句话说明这个站是干什么的，出现在对外接口与分享摘要里。也用于 llms.txt 与 OpenAPI 的 info.description。', '≤300 字') ?>
       <input type="text" name="site_desc" value="<?= e((string)$site['desc']) ?>"
-             maxlength="300" placeholder="例如：Wayfair 运营问答与文档，支持 REST / MCP / OpenAPI 接入">
+             maxlength="300" placeholder="例如：团队问答与文档知识库，支持 REST / MCP / OpenAPI 接入">
     </label>
 
     <div class="settings-sep"></div>
@@ -265,7 +265,7 @@ $nginxFull = nginx_snippet();
 
     <label><?= field_label('页脚版权文字', '留空则不显示页脚。支持换行，会原样输出（已转义）。', '留空不显示') ?>
       <textarea name="site_footer" rows="2" maxlength="300"
-                placeholder="例如：© 2026 Wayfair 运营组 · 内部资料"><?= e((string)$site['footer']) ?></textarea>
+                placeholder="例如：© 2026 知识库运营组 · 内部资料"><?= e((string)$site['footer']) ?></textarea>
     </label>
 
     <div class="form row-form">

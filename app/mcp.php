@@ -100,13 +100,15 @@ function mcp_tools(): array
         [
             'name'        => 'kb_search',
             'title'       => '搜索知识库',
-            'description' => '在绑定的知识库里做中文全文检索。用户问到任何业务问题、规则、话术、操作步骤时，先用这个工具查资料，再基于返回内容回答；不要凭常识编。返回条目带 [id:数字]，需要全文就用 kb_get。',
+            'description' => '在绑定的知识库里做中文全文检索。用户问到任何业务问题、规则、话术、操作步骤时，先用这个工具查资料，再基于返回内容回答；不要凭常识编。返回条目带 [id:数字]，需要全文就用 kb_get。'
+                . '这个 Key 可能绑定了多个分组，不传 group_id 时会一次搜全部；想只搜某一个就在 group_id 里填 kb_info 列出的 id。',
             'inputSchema' => [
                 'type'       => 'object',
                 'properties' => [
-                    'query' => ['type' => 'string', 'description' => '检索词或一句自然语言问题'],
-                    'limit' => ['type' => 'integer', 'description' => '返回条数，1~20，默认 8', 'minimum' => 1, 'maximum' => 20, 'default' => 8],
-                    'kind'  => ['type' => 'string', 'enum' => ['qa', 'doc'], 'description' => '只查问答(qa)或只查文档(doc)，不填则都查'],
+                    'query'    => ['type' => 'string', 'description' => '检索词或一句自然语言问题'],
+                    'limit'    => ['type' => 'integer', 'description' => '返回条数，1~20，默认 8', 'minimum' => 1, 'maximum' => 20, 'default' => 8],
+                    'kind'     => ['type' => 'string', 'enum' => ['qa', 'doc'], 'description' => '只查问答(qa)或只查文档(doc)，不填则都查'],
+                    'group_id' => ['type' => 'integer', 'description' => '可选，只在这个分组里搜；不填则搜全部可读分组'],
                 ],
                 'required' => ['query'],
             ],
@@ -128,12 +130,14 @@ function mcp_tools(): array
         [
             'name'        => 'kb_changes',
             'title'       => '拉取增量变更',
-            'description' => '按时间增量拉取本知识库的改动（含删除标记），用于把最新内容同步到对话上下文。第一次调用不传 since，之后把返回的 next_since 传回来即可。',
+            'description' => '按时间增量拉取本知识库的改动（含删除标记），用于把最新内容同步到对话上下文。第一次调用不传 since，之后把返回的 next_since 传回来即可。'
+                . '不传 group_id 时会覆盖这个 Key 能读的全部绑定分组。',
             'inputSchema' => [
                 'type'       => 'object',
                 'properties' => [
-                    'since' => ['type' => 'string', 'description' => '上次返回的 next_since，形如 2026-11-20 10:00:00；不填表示从头拉'],
-                    'limit' => ['type' => 'integer', 'description' => '最多返回条数，1~200，默认 100', 'minimum' => 1, 'maximum' => 200, 'default' => 100],
+                    'since'    => ['type' => 'string', 'description' => '上次返回的 next_since，形如 2026-11-20 10:00:00；不填表示从头拉'],
+                    'limit'    => ['type' => 'integer', 'description' => '最多返回条数，1~200，默认 100', 'minimum' => 1, 'maximum' => 200, 'default' => 100],
+                    'group_id' => ['type' => 'integer', 'description' => '可选，只看这个分组的变更；不填则看全部可读分组'],
                 ],
             ],
             'annotations' => $ro,
@@ -141,14 +145,15 @@ function mcp_tools(): array
         [
             'name'        => 'kb_info',
             'title'       => '查看当前知识库',
-            'description' => '查看这个 Key 绑定的是哪个知识库、有多少条内容、是否具备写权限。用户问「你现在连的是哪个库」时用。',
+            'description' => '查看这个 Key 绑定了哪些知识库、各有多少条内容、是否具备写权限。用户问「你现在连的是哪个库」时用；需要往多个分组之一写入前，也先用它确认 group_id。',
             'inputSchema' => ['type' => 'object', 'properties' => (object)[]],
             'annotations' => $ro,
         ],
         [
             'name'        => 'kb_upsert_qa',
             'title'       => '写入一条问答',
-            'description' => '把用户确认过的结论存进知识库。按问题内容去重：同一个问题已存在时更新答案并升版本，不会产生重复条目。需要该 Key 有写权限。只在用户明确说「记下来 / 存进知识库」时调用，不要自动写入。',
+            'description' => '把用户确认过的结论存进知识库。按问题内容去重：同一个问题已存在时更新答案并升版本，不会产生重复条目。需要该 Key 有写权限。只在用户明确说「记下来 / 存进知识库」时调用，不要自动写入。'
+                . 'Key 绑了多个分组时用 group_id 指定写进哪个，不填则写主分组；填了没有写权限的组会被拒绝，可先用 kb_info 查看可写分组。',
             'inputSchema' => [
                 'type'       => 'object',
                 'properties' => [
@@ -156,6 +161,7 @@ function mcp_tools(): array
                     'body'     => ['type' => 'string', 'description' => '答案正文，支持 Markdown'],
                     'title'    => ['type' => 'string', 'description' => '标题，可不填'],
                     'source'   => ['type' => 'string', 'description' => '来源标注，例如「ChatGPT 对话」「客服群」'],
+                    'group_id' => ['type' => 'integer', 'description' => '可选，写进哪个分组；必须是这个 Key 有写权限的组'],
                 ],
                 'required' => ['question', 'body'],
             ],
@@ -198,14 +204,34 @@ function mcp_tools(): array
 function mcp_call_tool(string $name, array $args, array $caps, array $user): void
 {
     $gid = (int)$caps['group_id'];
+    // 2.8.2：一把 Key 可能绑多个分组。MCP 工具的 group_id 参数按「可读集合」解析，
+    // 没传或传了集合外的值就走主分组（读操作这样处理最稳：Agent 乱猜一个 id
+    // 不该直接报错中断整轮对话）。写操作的越界判断在 kb_upsert_qa 里单独做，
+    // 那里必须硬拒——写错组会留下脏数据。
+    $wantG = (int)($args['group_id'] ?? 0);
+    $readGid = $wantG > 0 && caps_can_read($caps, $wantG) ? $wantG : $gid;
 
     if ($name === 'kb_info') {
-        $g = group_by_id($gid);
+        $g = group_by_id($readGid);
         $text = "知识库：" . ($g['name'] ?? '（不存在）') . "\n"
-            . '条目数：' . ($g ? group_entry_count($gid) : 0) . "\n"
+            . '条目数：' . ($g ? group_entry_count($readGid) : 0) . "\n"
             . '当前 Key 权限：' . ($caps['read'] ? '读' : '') . ($caps['read'] && $caps['write'] ? ' + ' : '')
-            . ($caps['write'] ? '写' : '') . "\n"
-            . '服务版本：' . APP_VERSION;
+            . ($caps['write'] ? '写' : '') . "\n";
+        // 绑了多个组时把清单列出来，否则 Agent 不知道还能往哪儿写
+        if (count($caps['group_ids']) > 1) {
+            $text .= "这个 Key 绑定了 " . count($caps['group_ids']) . " 个分组：\n";
+            foreach ($caps['group_ids'] as $x) {
+                $gg = group_by_id((int)$x);
+                if (!$gg) {
+                    continue;
+                }
+                $rw = (caps_can_read($caps, (int)$x) ? '读' : '')
+                    . (caps_can_write($caps, (int)$x) ? '写' : '');
+                $text .= '- id=' . (int)$x . ' ' . $gg['name'] . '（' . ($rw !== '' ? $rw : '无') . '）'
+                    . ' ' . group_entry_count((int)$x) . " 条\n";
+            }
+        }
+        $text .= '服务版本：' . APP_VERSION;
         mcp_tool_ok($text);
     }
 
@@ -221,7 +247,10 @@ function mcp_call_tool(string $name, array $args, array $caps, array $user): voi
         $limit = max(1, min(20, $limit));
         $kindRaw = (string)($args['kind'] ?? '');
         $kind = in_array($kindRaw, ['qa', 'doc'], true) ? $kindRaw : '';
-        $res = search_entries($q, [$gid], $kind, $limit, 0);
+        // 不指定 group_id 时在全部可读组里搜——多选 Key 的默认行为。
+        // 只搜主分组会让「绑了三个组却只搜到一个」变成静默漏结果，最难发现。
+        $scope = $wantG > 0 && caps_can_read($caps, $wantG) ? [$wantG] : $caps['read_ids'];
+        $res = search_entries($q, $scope, $kind, $limit, 0);
         if (!$res['items']) {
             mcp_tool_ok('没有检索到相关内容。可以换个说法再试，或直接告诉用户「知识库里没有」。');
         }
@@ -244,10 +273,20 @@ function mcp_call_tool(string $name, array $args, array $caps, array $user): voi
         if (!$row) {
             mcp_tool_fail('id=' . $id . ' 的条目不存在或已删除。');
         }
-        if ((int)$row['group_id'] !== $gid) {
+        if (!caps_can_read($caps, (int)$row['group_id'])) {
             mcp_tool_fail('id=' . $id . ' 不在当前 Key 绑定的知识库里。');
         }
         $text = mcp_render_entry($row, 100000);
+        // 外链视频（2.8.2）：条目上挂的视频也一并告诉 Agent，
+        // 否则它回答「这个教程讲了什么」时完全不知道旁边还贴着视频。
+        $vids = videos_of_entry($id);
+        if ($vids) {
+            $text .= "\n---\n视频：\n";
+            foreach ($vids as $v) {
+                $text .= '- ' . ($v['title'] !== '' ? $v['title'] : ($v['provider_name'] ?: '外链'))
+                    . '：' . $v['url'] . "\n";
+            }
+        }
         if ($row['kind'] === 'doc') {
             $links = doc_entries($id);
             if ($links) {
@@ -266,8 +305,13 @@ function mcp_call_tool(string $name, array $args, array $caps, array $user): voi
         }
         $since = trim((string)($args['since'] ?? ''));
         $limit = max(1, min(200, (int)($args['limit'] ?? 100)));
-        $sql = 'SELECT * FROM ' . tbl('entries') . ' WHERE group_id = ?';
-        $p = [$gid];
+        $scope = $wantG > 0 && caps_can_read($caps, $wantG) ? [$wantG] : $caps['read_ids'];
+        if (!$scope) {
+            mcp_tool_ok('这个 Key 没有可读分组。');
+        }
+        $in = implode(',', array_fill(0, count($scope), '?'));
+        $sql = 'SELECT * FROM ' . tbl('entries') . ' WHERE group_id IN (' . $in . ')';
+        $p = $scope;
         if ($since !== '') {
             $sql .= ' AND updated_at > ?';
             $p[] = $since;
@@ -298,6 +342,28 @@ function mcp_call_tool(string $name, array $args, array $caps, array $user): voi
         if ($question === '' || trim($body) === '') {
             mcp_tool_fail('question 和 body 都不能为空。');
         }
+        /*
+         * 写进哪个组（2.8.2）。
+         *
+         * 读操作猜错 group_id 可以退回主分组，写操作不行：写错组的数据已经在库里了，
+         * 而且不会报错，事后要一条条翻出来删。所以这里传了集合外的 group_id 必须硬拒，
+         * 并且明确告诉 Agent 有哪些可选，让它下一轮自己改对。
+         */
+        $writeGid = $gid;
+        if ($wantG > 0) {
+            if (!caps_can_write($caps, $wantG)) {
+                $avail = [];
+                foreach ($caps['write_ids'] as $x) {
+                    $gg = group_by_id((int)$x);
+                    if ($gg) {
+                        $avail[] = 'id=' . (int)$x . ' ' . $gg['name'];
+                    }
+                }
+                mcp_tool_fail('这个 Key 没有分组 #' . $wantG . ' 的写权限。可写分组：'
+                    . ($avail ? implode('、', $avail) : '（无）'));
+            }
+            $writeGid = $wantG;
+        }
         $it = [
             'kind'     => 'qa',
             'question' => $question,
@@ -305,7 +371,7 @@ function mcp_call_tool(string $name, array $args, array $caps, array $user): voi
             'title'    => trim((string)($args['title'] ?? '')),
             'source'   => trim((string)($args['source'] ?? '')) ?: 'MCP',
         ];
-        $r = upsert_qa($gid, $it, (int)$user['id'], 'upsert');
+        $r = upsert_qa($writeGid, $it, (int)$user['id'], 'upsert');
         $label = ['created' => '已新增', 'updated' => '已更新', 'skipped' => '内容与原来一致，已跳过'][$r['action']] ?? $r['action'];
         audit('mcp_upsert_qa', 'id=' . $r['id'] . ' action=' . $r['action']);
         mcp_tool_ok($label . '：id=' . (int)$r['id'] . '，当前版本 v' . (int)$r['version'] . '。');

@@ -25,19 +25,21 @@ $tipMcp = '<p><b>ChatGPT 连接器 → 添加自定义 MCP 服务器</b>（不�
     . '<p><b>Dify / n8n / 自写 Agent：</b>走 REST，不需要 MCP。</p>'
     . '<p><b>自定义 GPT（Actions）：</b>Action → Import from URL 填 OpenAPI 地址 → '
     . '认证选 API Key → Auth Type 选 Bearer → 粘 Key。官方已宣布自定义 GPT 逐步退役，这条只适合过渡用。</p>'
-    . '<p class="muted"><b>注意权限边界。</b>一个 Key 只能读写它绑定的那个分组；只勾了「读取」的 Key，'
-    . '连上去也写不进去。给第三方 AI 用之前想清楚：这个分组的内容会随对话一起发给对方。</p>';
+    . '<p><b>注意权限边界。</b>一把 Key 只能在它绑定的那些分组里读写；只勾了「读取」的 Key，'
+    . '连上去也写不进去。给第三方 AI 用之前想清楚：这些分组的内容会随对话一起发给对方。</p>';
 
 $tipKey = '<p>Key 只显示一次明文，之后库里留加密副本，可随时点「显示」还原。</p>'
-    . '<p><b>读 / 写</b>：读=搜索与查看，写=新增或修改条目。写权限需要你自己拥有该分组的写权限，'
-    . '否则勾了也不生效。</p>'
+    . '<p><b>绑定分组</b>：可以勾多个。勾了几个，这把 Key 就能在那几个分组里活动；'
+    . '绑多个组时，Agent 在调用里传 group_id 就能指定具体用哪个，不传则一次覆盖全部。</p>'
+    . '<p><b>读 / 写</b>：读=搜索与查看，写=新增或修改条目。写权限需要你自己拥有**每一个**所勾分组的写权限，'
+    . '否则勾了也不生效——只要有一个组你只能读，整把 Key 的写权限就不会给。</p>'
     . '<p><b>有效期</b>留空即永久。到期或吊销后，用它的 Agent 会立刻失效。</p>';
 ?>
 
 <section class="page-head">
   <div>
     <h1 class="page-title">我的 API Key</h1>
-    <p class="page-desc">给 Agent 用的访问凭证。每个 Key 只对一个分组生效，读和写可以分开授权。<?=
+    <p class="page-desc">给 Agent 用的访问凭证。一把 Key 可以绑一个或多个分组，读和写可以分开授权。<?=
       tip_text('对外提供的是 /api.php（REST）与 /mcp.php（MCP）两个入口，同一把 Key 通用。', '', '页面说明') ?></p>
   </div>
 </section>
@@ -138,22 +140,38 @@ $tipKey = '<p>Key 只显示一次明文，之后库里留加密副本，可随�
         <label>名称
           <input type="text" name="name" placeholder="例如：客服 Agent" maxlength="60">
         </label>
-        <label>绑定分组
-          <select name="group_id" id="keyGroup" required>
-            <?php foreach ($groups as $g): $p = $perms[(int)$g['id']] ?? ['read' => false, 'write' => false]; ?>
-              <option value="<?= (int)$g['id'] ?>"
-                      data-read="<?= $p['read'] ? 1 : 0 ?>"
-                      data-write="<?= $p['write'] ? 1 : 0 ?>">
-                <?= e($g['name']) ?><?= $p['write'] ? '（可读写）' : '（只读）' ?>
-              </option>
+        <?php
+        /*
+         * 绑定分组改成多选（2.8.2）。
+         *
+         * 用 checkbox 而不是 <select multiple>：后者在没按 Ctrl 的多选习惯下
+         * 会「勾一个丢一个」，而这里选错直接影响权限范围，不能靠用户懂浏览器。
+         * name 必须是 group_ids[]，不带 [] 的话 PHP 只会收到最后一个值。
+         */
+        ?>
+        <div class="field-group">
+          <div class="field-label">绑定分组<span class="tiny muted">（可多选，至少一个）</span></div>
+          <div class="group-pick">
+            <?php foreach ($groups as $g):
+                $p = $perms[(int)$g['id']] ?? ['read' => false, 'write' => false];
+                if (!$p['read'] && !$p['write']) {
+                    continue;
+                }
+            ?>
+              <label class="check">
+                <input type="checkbox" name="group_ids[]" value="<?= (int)$g['id'] ?>"
+                       data-read="<?= $p['read'] ? 1 : 0 ?>"
+                       data-write="<?= $p['write'] ? 1 : 0 ?>">
+                <span><?= e($g['name']) ?><span class="tiny muted">（<?= $p['write'] ? '可读写' : '只读' ?>）</span></span>
+              </label>
             <?php endforeach; ?>
-          </select>
-        </label>
+          </div>
+        </div>
         <div class="checks">
           <label class="check"><input type="checkbox" name="can_read" value="1" id="canRead" checked> 读取</label>
           <label class="check"><input type="checkbox" name="can_write" value="1" id="canWrite"> 写入</label>
         </div>
-        <div class="hint" id="scopeHint">写权限需要你本身拥有该分组的写权限，否则不会生效。</div>
+        <div class="hint" id="scopeHint">写权限需要你本身拥有所选分组的写权限；只勾了只读分组时，写入不会生效。</div>
         <label>有效期（留空为永久）
           <input type="date" name="expires_at">
         </label>
@@ -232,7 +250,32 @@ print(kb.search("库存清零", limit=3))</code></pre>
                 </div>
               <?php endif; ?>
             </td>
-            <td><?= e($r['group_name'] ?: '—') ?></td>
+            <td>
+              <?php
+              $bind = $bindByKey[(int)$r['id']] ?? [];
+              if (!$bind) {
+                  echo '<span class="tiny muted">—</span>';
+              } elseif (count($bind) === 1) {
+                  $g0 = $groupNames[$bind[0]] ?? null;
+                  echo e($g0['name'] ?? ('#' . $bind[0]));
+              } else {
+                  // 绑了多个组：全列出来，但超过 3 个就折叠，避免一行撑爆表格
+                  $names = [];
+                  foreach ($bind as $gid) {
+                      $gg = $groupNames[$gid] ?? null;
+                      $names[] = e($gg['name'] ?? ('#' . $gid));
+                  }
+                  $head = array_slice($names, 0, 3);
+                  echo implode('、', $head);
+                  if (count($names) > 3) {
+                      echo '<details class="inline-more"><summary class="tiny muted">另 '
+                          . (count($names) - 3) . ' 个</summary>'
+                          . implode('、', array_slice($names, 3)) . '</details>';
+                  }
+                  echo '<div class="tiny muted">共 ' . count($bind) . ' 个分组</div>';
+              }
+              ?>
+            </td>
             <td>
               <?= (int)$r['can_read'] ? '读' : '' ?><?= (int)$r['can_read'] && (int)$r['can_write'] ? ' + ' : '' ?><?= (int)$r['can_write'] ? '写' : '' ?>
             </td>

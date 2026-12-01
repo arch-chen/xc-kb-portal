@@ -208,7 +208,7 @@ function agent_tool_search(array $user, array $args): array
         );
     }
 
-    // 2.3.1：模型常把「帮我看下 wayfair 知识库里关于积分套餐的内容」整句丢进来。
+    // 2.3.1：模型常把「帮我看下我的知识库里关于积分套餐的内容」整句丢进来。
     // 中文二字组覆盖率一被长句稀释就召回为空，于是出现「2149 条在库里却说查不到」的假象。
     // 先按原句搜，空了就拆词再搜一轮，把「检索式」这件事从模型手里接管过来。
     $res = search_entries($query, $gids, '', $limit, 0);
@@ -259,7 +259,7 @@ function agent_tool_search(array $user, array $args): array
  *
  * 做法（零依赖、不引入分词库）：把提问话术当停用片段从**句中任意位置**删掉，
  * 剩下的就是实词串；再按空白/标点切一下，取最长的那段。
- * 「帮我看下 wayfair 知识库里关于积分套餐的内容」→「wayfair 积分套餐」→ 取「积分套餐」。
+ * 「帮我看下我的知识库里关于积分套餐的内容」→「我的知识库 积分套餐」→ 取「积分套餐」。
  */
 function agent_search_terms(string $q): string
 {
@@ -300,7 +300,7 @@ function agent_search_terms(string $q): string
     }
 
     // 按空白与标点切开，挑信息量最大的那段。
-    // 单纯比长度会选错：「wayfair 积分套餐」里 wayfair 是 7 个字母但只是品牌名，
+    // 单纯比长度会选错：「SKU 积分套餐」里 SKU 是 3 个字母但只是品类缩写，
     // 真正的检索目标是中文实词串。所以先按「含中文的段优先」，再在里面比长度。
     $parts = preg_split('/[\s,，。、；;：:！!？?~～\-—_\/|]+/u', $s, -1, PREG_SPLIT_NO_EMPTY) ?: [];
     $best = '';

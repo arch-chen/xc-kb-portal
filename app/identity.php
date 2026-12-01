@@ -128,3 +128,107 @@ function sync_user_group_names(int $uid, string $oldNick, string $newNick): int
     }
     return $n;
 }
+
+/* ---------------- 用户对外唯一 ID（2.8.2） ---------------- */
+
+/**
+ * 对外 ID 的字母表：去掉 0/O/1/I/l。
+ * 这个 ID 是要给人念、给人抄、互相报的（「把这组迁移给 u_k3m9p2qr7t」），
+ * 所以先排除视觉与听觉上会混的字符，而不是图省事直接上完整 base32。
+ */
+const UID_ALPHA = 'abcdefghjkmnpqrstuvwxyz23456789';
+const UID_LEN = 10;
+
+/** 生成一个对外 ID（不保证唯一，唯一性由 uid_code_issue 校验） */
+function uid_code_random(): string
+{
+    $a = UID_ALPHA;
+    $max = strlen($a) - 1;
+    $s = 'u_';
+    for ($i = 0; $i < UID_LEN; $i++) {
+        $s .= $a[random_int(0, $max)];
+    }
+    return $s;
+}
+
+/**
+ * 给一个用户补上对外 ID（已有就原样返回）。
+ *
+ * 为什么不是「注册时生成一次就完了」：
+ *   2.8.2 之前建的账号没有这个值，迁移里回填过一遍，但迁移中途某一行失败、
+ *   或者站点是从更老的库手工导过来的，都会留下 NULL。这里做成幂等入口：
+ *   任何要展示 ID 的地方先调它，保证页面上永远不会出现空的 ID。
+ *
+ * 碰撞处理：库里已有就重摇，最多 8 次。唯一索引是第二道防线——
+ * 并发下两个请求同时摇到同一个码，后写的那条会抛唯一约束，这里捕获后重试。
+ */
+function uid_code_issue(int $userId): string
+{
+    if ($userId <= 0) {
+        return '';
+    }
+    $cur = (string)val('SELECT uid_code FROM ' . tbl('users') . ' WHERE id = ?', [$userId], '');
+    if ($cur !== '') {
+        return $cur;
+    }
+    for ($try = 0; $try < 8; $try++) {
+        $code = uid_code_random();
+        $dup = (int)val('SELECT COUNT(*) FROM ' . tbl('users') . ' WHERE uid_code = ?', [$code], 0);
+        if ($dup > 0) {
+            continue;
+        }
+        try {
+            q('UPDATE ' . tbl('users') . ' SET uid_code = ? WHERE id = ? AND (uid_code IS NULL OR uid_code = ?)', [$code, $userId, '']);
+            $now = (string)val('SELECT uid_code FROM ' . tbl('users') . ' WHERE id = ?', [$userId], '');
+            if ($now !== '') {
+                return $now;
+            }
+        } catch (Throwable $e) {
+            // 唯一索引撞车，换一个再试
+        }
+    }
+    return '';
+}
+
+/**
+ * 按对外 ID 找用户；也接受纯数字（内部 id）方便后台排查。
+ *
+ * **大小写不敏感**：用户会把 ID 念给别人、抄在纸上、从微信里复制，
+ * 全大写（U_6XH6SAGAUM）很常见。ID 只在库里存小写一份，
+ * 查之前先 strtolower——不能指望用户记得「要小写」。
+ * 注意不能靠 SQL 的 LOWER(uid_code) = ?：那样用不上唯一索引。
+ */
+function user_by_uid_code(string $code): ?array
+{
+    $code = strtolower(trim($code));
+    if ($code === '') {
+        return null;
+    }
+    // 只保留字母数字和那一个下划线，去掉用户顺手粘进来的空格、零宽字符
+    $code = (string)preg_replace('/[^a-z0-9_]/', '', $code);
+    if ($code === '') {
+        return null;
+    }
+    if (preg_match('/^u_[a-z0-9]{6,20}$/', $code)) {
+        return one('SELECT * FROM ' . tbl('users') . ' WHERE uid_code = ?', [$code]);
+    }
+    // 用户可能把「u_」抄丢了
+    if (preg_match('/^[a-z0-9]{8,20}$/', $code)) {
+        return one('SELECT * FROM ' . tbl('users') . ' WHERE uid_code = ?', ['u_' . $code]);
+    }
+    if (ctype_digit($code)) {
+        return one('SELECT * FROM ' . tbl('users') . ' WHERE id = ?', [(int)$code]);
+    }
+    return null;
+}
+
+/** 用户的对外标识：优先 uid_code，没有就补一个（老账号兜底） */
+function user_code(array $user): string
+{
+    $c = (string)($user['uid_code'] ?? '');
+    if ($c !== '') {
+        return $c;
+    }
+    $id = (int)($user['id'] ?? 0);
+    return $id > 0 ? uid_code_issue($id) : '';
+}

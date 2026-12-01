@@ -150,6 +150,7 @@ function schema_install(bool $fresh = false): void
         email {$VC(190)} NULL,
         email_verified_at $DT NULL,
         notify_mail $TINY NOT NULL DEFAULT 1,
+        uid_code {$VC(24)} NULL,
         role {$VC(16)} NOT NULL DEFAULT 'user',
         status $TINY NOT NULL DEFAULT 1,
         created_at $DT NULL,
@@ -227,6 +228,44 @@ function schema_install(bool $fresh = false): void
         expires_at $DT NULL,
         last_used_at $DT NULL,
         revoked $TINY NOT NULL DEFAULT 0,
+        created_at $DT NULL
+    )$ENG";
+
+    /*
+     * 2.8.2：一把 Key 可以绑多个分组。
+     *
+     * api_keys.group_id 保留不动，存「主分组」——老 Key 全在这一列里，删了就得回填，
+     * 回填中途出错会让现有 Agent 集体失联。key_caps() 的取法是
+     * 「连接表有行 → 用连接表；连接表没行 → 退回 group_id」，两条路径都成立。
+     *
+     * 为什么不把 group_id 改成逗号分隔的串：那样每条判定都要自己 split，
+     * 「这把 Key 有没有 X 组权限」会退化成字符串匹配，越权只差一个手指头。
+     */
+    $tables['api_key_groups'] = "CREATE TABLE IF NOT EXISTS {T}api_key_groups (
+        id $PK,
+        key_id $INT NOT NULL,
+        group_id $INT NOT NULL,
+        created_at $DT NULL
+    )$ENG";
+
+    /*
+     * 2.8.2：条目的外链视频。
+     *
+     * 只存 URL 与解析出来的 provider / video_id，**不存 iframe HTML**：
+     * 渲染时按白名单重新拼 embed 地址，库里就算被人塞了 <script> 也拼不出来。
+     * 单独建表而不是在 entries 上放 JSON 列：一个条目可能有多个视频，
+     * JSON 列得「读出来→改数组→整体写回」，两个管理员同时编辑会互相覆盖。
+     */
+    $tables['entry_videos'] = "CREATE TABLE IF NOT EXISTS {T}entry_videos (
+        id $PK,
+        entry_id $INT NOT NULL,
+        group_id $INT NOT NULL DEFAULT 0,
+        url {$VC(500)} NOT NULL,
+        provider {$VC(16)} NOT NULL DEFAULT '',
+        video_id {$VC(120)} NOT NULL DEFAULT '',
+        title {$VC(255)} NULL,
+        sort $INT NOT NULL DEFAULT 0,
+        created_by $INT NULL,
         created_at $DT NULL
     )$ENG";
 
@@ -589,7 +628,7 @@ function schema_install(bool $fresh = false): void
     )$ENG";
 
     if ($fresh) {
-        $order = ['ai_agent_msgs', 'ai_agent_runs', 'pay_events', 'ai_tasks', 'ai_orders', 'redeem_logs', 'redeem_codes', 'ai_calls', 'credit_logs', 'credit_wallets', 'user_plans', 'ai_plans', 'ai_models', 'storage_jobs', 'attachment_replicas', 'attachments', 'storage_providers', 'mail_log', 'email_codes', 'audit_log', 'throttle', 'entry_versions', 'entry_grams', 'doc_links', 'system_keys', 'api_keys', 'entries', 'group_user', 'groups', 'settings', 'users'];
+        $order = ['ai_agent_msgs', 'ai_agent_runs', 'pay_events', 'ai_tasks', 'ai_orders', 'redeem_logs', 'redeem_codes', 'ai_calls', 'credit_logs', 'credit_wallets', 'user_plans', 'ai_plans', 'ai_models', 'storage_jobs', 'attachment_replicas', 'attachments', 'storage_providers', 'mail_log', 'email_codes', 'audit_log', 'throttle', 'entry_versions', 'entry_grams', 'doc_links', 'entry_videos', 'system_keys', 'api_key_groups', 'api_keys', 'entries', 'group_user', 'groups', 'settings', 'users'];
         foreach ($order as $t) {
             $pdo->exec('DROP TABLE IF EXISTS ' . tbl($t));
         }
@@ -607,6 +646,10 @@ function schema_install(bool $fresh = false): void
         'CREATE INDEX IF NOT EXISTS {T}idx_grams ON {T}entry_grams (gram)',
         'CREATE INDEX IF NOT EXISTS {T}idx_grams_entry ON {T}entry_grams (entry_id)',
         'CREATE INDEX IF NOT EXISTS {T}idx_keys_hash ON {T}api_keys (key_hash)',
+        'CREATE INDEX IF NOT EXISTS {T}idx_kg_key ON {T}api_key_groups (key_id)',
+        'CREATE INDEX IF NOT EXISTS {T}idx_kg_group ON {T}api_key_groups (group_id)',
+        'CREATE INDEX IF NOT EXISTS {T}idx_ev_entry ON {T}entry_videos (entry_id)',
+        'CREATE INDEX IF NOT EXISTS {T}idx_ev_group ON {T}entry_videos (group_id)',
         'CREATE INDEX IF NOT EXISTS {T}idx_syskeys_hash ON {T}system_keys (key_hash)',
         'CREATE INDEX IF NOT EXISTS {T}idx_doclinks_doc ON {T}doc_links (doc_id)',
         'CREATE INDEX IF NOT EXISTS {T}idx_entries_qfp ON {T}entries (group_id, qfp)',
@@ -646,8 +689,10 @@ function schema_install(bool $fresh = false): void
     // 昵称也要唯一：MySQL 的 utf8mb4_unicode_ci 本身不区分大小写，SQLite 得显式 COLLATE NOCASE
     $uniq = [
         'CREATE UNIQUE INDEX IF NOT EXISTS {T}uq_users_username ON {T}users (username)',
+        'CREATE UNIQUE INDEX IF NOT EXISTS {T}uq_users_uid ON {T}users (uid_code)',
         'CREATE UNIQUE INDEX IF NOT EXISTS {T}uq_groups_slug ON {T}groups (slug)',
         'CREATE UNIQUE INDEX IF NOT EXISTS {T}uq_gu ON {T}group_user (group_id, user_id)',
+        'CREATE UNIQUE INDEX IF NOT EXISTS {T}uq_kg ON {T}api_key_groups (key_id, group_id)',
     ];
     $uniq[] = db_driver() === 'mysql'
         ? 'CREATE UNIQUE INDEX {T}uq_users_nick ON {T}users (display_name)'

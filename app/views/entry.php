@@ -37,6 +37,13 @@ $inAdmin = $inAdmin ?? false;
   <div class="prose">
     <?= md((string)$e['body']) ?>
   </div>
+
+  <?php
+  // 外链视频（2.8.2）。放在正文之后：视频通常是「补充材料」，
+  // 正文先给要读的东西，想看的再往下拉，而不是一进页面就被 iframe 挡住内容。
+  $canWrite = $canWrite ?? false;
+  require BASE_PATH . '/app/views/_videos.php';
+  ?>
 </article>
 
 <?php if (!empty($versions)): ?>

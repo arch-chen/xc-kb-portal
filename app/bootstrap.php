@@ -25,9 +25,15 @@ require BASE_PATH . '/app/auth.php';
 require BASE_PATH . '/app/identity.php';
 require BASE_PATH . '/app/register.php';
 require BASE_PATH . '/app/perm.php';
+// API Key 的分组能力判定（2.8.2 多选分组）：网页后台与 Agent 接口共用
+require BASE_PATH . '/app/apikey.php';
+// 分组复制 / 迁移（2.8.2）：成套搬运 entries/索引/版本/关联/附件/视频
+require BASE_PATH . '/app/gtransfer.php';
 require BASE_PATH . '/app/search.php';
 require BASE_PATH . '/app/storage.php';
 require BASE_PATH . '/app/files.php';
+// 外链视频（2.8.2）：白名单解析 + 只由 provider/video_id 拼 iframe 地址
+require BASE_PATH . '/app/video.php';
 // 文档预览（2.8.0）：从附件里解出正文给人看，依赖 ZipArchive + SimpleXML
 require BASE_PATH . '/app/preview.php';
 require BASE_PATH . '/app/ai/gateway.php';

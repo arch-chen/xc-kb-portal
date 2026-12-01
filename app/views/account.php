@@ -15,6 +15,28 @@ $notify = (int)($u['notify_mail'] ?? 1) === 1;
   <h2 class="panel-title">账号信息</h2>
   <div class="kv">
     <div><span>账号</span><b class="mono"><?= e($u['username']) ?></b></div>
+    <?php
+    /*
+     * 对外用户 ID（2.8.2）。
+     *
+     * 界面上给的是 uid_code 而不是自增 id：这个值是拿去给别人的
+     * （「把分组迁移给 u_k3m9p2qr7t」），而自增 id 可以顺着 1、2、3 试出来，
+     * 泄露了就等于告诉别人站上有多少用户、谁先注册的。
+     * 随机码不可枚举，念出来也不容易听错（字母表里没有 0/O/1/I）。
+     */
+    $myUid = user_code($u);
+    ?>
+    <div>
+      <span>我的用户 ID</span>
+      <b>
+        <code id="myUidCode"><?= e($myUid) ?></code>
+        <?php if ($myUid !== ''): ?>
+          <button type="button" class="link tiny" data-copy="<?= e($myUid) ?>">复制</button>
+        <?php endif; ?>
+        <?= tip_text('别人要把分组迁移给你时，需要这个 ID。它不是登录名，也不能用来登录；'
+            . '知道它只能给你转东西，不能看你的内容。', '', '用户 ID 说明') ?>
+      </b>
+    </div>
     <div><span>昵称</span><b><?= e($u['display_name'] ?: $u['username']) ?></b></div>
     <div><span>角色</span><b><?= $u['role'] === 'admin' ? '管理员 ' . tip_text('后台全通；前台与普通用户同权同价，一样要自己建分组、一样按套餐计费。', '', '角色说明') : '普通用户' ?></b></div>
     <div>

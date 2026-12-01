@@ -228,27 +228,46 @@
     });
   }
 
-  // 建 Key 时按用户实际权限禁用「写」
-  var groupSel = document.getElementById('keyGroup');
+  /* 建 Key 时按用户实际权限禁用「写」。
+     2.8.2 起绑定分组是多选（checkbox[name="group_ids[]"]），判定规则跟着变：
+     只要有**任意一个**所勾分组你只能读，整把 Key 的写权限就不可用——
+     因为 Key 的 can_write 是整把 Key 一个开关，不是逐组的，
+     允许多选之后还按「第一个组能写就放行」会让 Agent 一头撞在
+     另一个只读组上，报错信息还看不懂。 */
+  var groupBoxes = document.querySelectorAll('input[name="group_ids[]"]');
   var canWrite = document.getElementById('canWrite');
   var canRead = document.getElementById('canRead');
   var hint = document.getElementById('scopeHint');
-  if (groupSel && canWrite && canRead) {
+  if (groupBoxes.length && canWrite && canRead) {
     var sync = function () {
-      var opt = groupSel.options[groupSel.selectedIndex];
-      if (!opt) return;
-      var hasWrite = opt.getAttribute('data-write') === '1';
-      var hasRead = opt.getAttribute('data-read') === '1';
-      canWrite.disabled = !hasWrite;
-      if (!hasWrite) canWrite.checked = false;
-      canRead.checked = hasRead ? canRead.checked : true;
+      var picked = 0, readOnly = 0, noWrite = 0;
+      Array.prototype.forEach.call(groupBoxes, function (b) {
+        if (!b.checked) return;
+        picked++;
+        if (b.getAttribute('data-write') !== '1') readOnly++;
+        if (b.getAttribute('data-read') !== '1') noWrite++;
+      });
+      // 一个都没勾时不禁用，让用户能看到提示而不是对着灰按钮发懵
+      var canW = picked > 0 && readOnly === 0;
+      canWrite.disabled = !canW;
+      if (!canW) canWrite.checked = false;
       if (hint) {
-        hint.textContent = hasWrite
-          ? '该分组你可以写，勾上「写入」后 Agent 才能新增或修改内容。'
-          : '你在这个分组只有读权限，写选项已禁用。';
+        if (picked === 0) {
+          hint.textContent = '先勾选至少一个分组。';
+        } else if (readOnly > 0) {
+          hint.textContent = '所选的 ' + picked + ' 个分组里有 ' + readOnly
+            + ' 个你只有读权限，写入选项已禁用；想写入就只勾可读写的分组。';
+        } else {
+          hint.textContent = '所选的 ' + picked + ' 个分组你都能写，勾上「写入」后 Agent 才能新增或修改内容。';
+        }
       }
     };
-    groupSel.addEventListener('change', sync);
+    Array.prototype.forEach.call(groupBoxes, function (b) {
+      b.addEventListener('change', sync);
+    });
+    // 老的单选下拉若还在（旧模板缓存），也绑上，避免回退到这个页面时行为不一致
+    var groupSel = document.getElementById('keyGroup');
+    if (groupSel) groupSel.addEventListener('change', sync);
     sync();
   }
 

@@ -745,6 +745,7 @@ function ctrl_entry(): void
         'e' => $e, 'group' => $g,
         'docs' => entry_docs($id),
         'versions' => entry_versions($id),
+        'videos' => videos_renderable(videos_of_entry($id)),
         'canWrite' => can_write_group((int)$u['id'], (int)$e['group_id']),
     ]);
 }
@@ -766,6 +767,7 @@ function ctrl_doc(): void
     view('doc', [
         'title' => $e['title'],
         'e' => $e, 'group' => $g, 'items' => doc_entries($id),
+        'videos' => videos_renderable(videos_of_entry($id)),
         'canWrite' => can_write_group((int)$u['id'], (int)$e['group_id']),
     ]);
 }
@@ -885,29 +887,78 @@ function ctrl_keys(): void
         csrf_check();
         $action = post('action');
         if ($action === 'create') {
-            $gid = (int)post('group_id');
-            $perm = group_perm($uid, $gid);
+            /*
+             * 多选分组（2.8.2）。
+             *
+             * 表单发的是 group_ids[]，但老客户端 / 手工提交可能还是单值 group_id，
+             * 两种都收。这里只用 …[] 是因为「同一把 Key 绑哪些组」本来就是多值，
+             * 单值 name 会让浏览器只提交最后勾的那个——用户勾了三个、实际只绑一个，
+             * 而且页面不会报错。
+             */
+            $gidsRaw = $_POST['group_ids'] ?? null;
+            if (!is_array($gidsRaw)) {
+                $gidsRaw = post('group_id') !== '' ? [post('group_id')] : [];
+            }
+            $gids = [];
+            foreach ($gidsRaw as $g) {
+                $g = (int)$g;
+                if ($g > 0 && !in_array($g, $gids, true)) {
+                    $gids[] = $g;
+                }
+            }
+            if (!$gids) {
+                flash('请至少选择一个分组', 'err');
+                redirect(u('keys'));
+            }
             $wantRead = post('can_read') === '1';
             $wantWrite = post('can_write') === '1';
-            if (!$perm['read'] && !$perm['write']) {
-                flash('你没有这个分组的权限', 'err');
+
+            /*
+             * 逐个分组校验权限，并把没权限的剔掉。
+             *
+             * 为什么是「剔除」而不是「整单失败」：分组列表是动态的，用户勾了三个组、
+             * 提交前管理员刚好撤掉其中一个的授权，这种情况整单失败对他来说莫名其妙。
+             * 但如果一个都不剩，就得明确报错——否则会生成一把什么都干不了的 Key。
+             */
+            $okGids = [];
+            $denied = 0;
+            foreach ($gids as $g) {
+                $perm = group_perm($uid, $g);
+                if (!$perm['read'] && !$perm['write']) {
+                    $denied++;
+                    continue;
+                }
+                $okGids[] = $g;
+            }
+            if (!$okGids) {
+                flash('你没有所选分组的权限', 'err');
                 redirect(u('keys'));
             }
             // 不允许申请超出自身权限的能力
-            $canRead = $wantRead && $perm['read'];
-            $canWrite = $wantWrite && $perm['write'];
+            $canRead = $wantRead;
+            $canWrite = $wantWrite;
+            foreach ($okGids as $g) {
+                $perm = group_perm($uid, $g);
+                if (!$perm['read']) {
+                    $canRead = false;
+                }
+                if (!$perm['write']) {
+                    $canWrite = false;
+                }
+            }
             if (!$canRead && !$canWrite) {
-                flash('请至少选择读或写；写权限需要你先拥有该分组的写权限', 'err');
+                flash('请至少选择读或写；写权限需要你先拥有所选分组的写权限', 'err');
                 redirect(u('keys'));
             }
             $exp = post('expires_at');
             if ($exp !== '' && !preg_match('/^\d{4}-\d{2}-\d{2}$/', $exp)) {
                 $exp = '';
             }
-            $r = issue_api_key($uid, post('name'), $gid, $canRead, $canWrite, $exp !== '' ? $exp . ' 23:59:59' : null);
+            $r = issue_api_key($uid, post('name'), $okGids, $canRead, $canWrite, $exp !== '' ? $exp . ' 23:59:59' : null);
             $_SESSION['new_key'] = $r['key'];
-            audit('create_api_key', 'id=' . $r['id'] . ' group=' . $gid);
-            flash('API Key 已创建，之后随时可以在本页查看完整 Key');
+            audit('create_api_key', 'id=' . $r['id'] . ' groups=' . implode(',', $okGids));
+            flash('API Key 已创建，之后随时可以在本页查看完整 Key'
+                . ($denied > 0 ? '（有 ' . $denied . ' 个分组因你没有权限已跳过）' : ''));
             redirect(u('keys'));
         }
         if ($action === 'revoke') {
@@ -933,6 +984,35 @@ function ctrl_keys(): void
     foreach ($groups as $g) {
         $perms[(int)$g['id']] = group_perm($uid, (int)$g['id']);
     }
+    /*
+     * 每把 Key 的分组清单（2.8.2）。
+     *
+     * 列表要显示「绑了哪几个组」，但一把 Key 一条查询会变成 N+1。
+     * 一次把当前用户所有 Key 的绑定关系捞出来，在内存里按 key_id 分组。
+     * 走 key_group_ids() 而不是直接查连接表：那个函数带「连接表为空退回主分组」
+     * 的兜底，页面显示才能跟 API 实际生效的范围一致——否则会出现
+     * 「页面说绑了 1 个组、Agent 实际能读 2 个」这种谁也说不清的状态。
+     */
+    $bindByKey = [];
+    foreach ($rows as $r) {
+        $bindByKey[(int)$r['id']] = key_group_ids($r);
+    }
+    $groupNames = [];
+    if ($bindByKey) {
+        $allGids = [];
+        foreach ($bindByKey as $gs) {
+            foreach ($gs as $g) {
+                $allGids[$g] = true;
+            }
+        }
+        if ($allGids) {
+            $ids = array_keys($allGids);
+            $ph = implode(',', array_fill(0, count($ids), '?'));
+            foreach (all('SELECT id, name, slug FROM ' . tbl('groups') . " WHERE id IN ($ph)", $ids) as $g) {
+                $groupNames[(int)$g['id']] = $g;
+            }
+        }
+    }
     // 回显用的脱敏文本；旧版本创建的 Key 只有哈希，key_plain 为空，页面会提示重建
     foreach ($rows as &$r) {
         $plain = secret_decrypt((string)($r['key_plain'] ?? ''));
@@ -942,6 +1022,7 @@ function ctrl_keys(): void
     view('keys', [
         'title' => '我的 API Key', 'rows' => $rows, 'groups' => $groups,
         'perms' => $perms, 'newKey' => $newKey,
+        'bindByKey' => $bindByKey, 'groupNames' => $groupNames,
     ]);
 }
 
@@ -1253,7 +1334,27 @@ function ctrl_admin_keys(): void
                  LEFT JOIN ' . tbl('users') . ' u ON u.id = k.user_id
                  LEFT JOIN ' . tbl('groups') . ' g ON g.id = k.group_id
                  ORDER BY k.id DESC');
-    view('admin_keys', ['title' => 'API Key 总览', 'rows' => $rows]);
+    // 2.8.2：一把 Key 可能绑多个分组，总览页也得看全，否则管理员会以为
+    // 「这把 Key 只在一个组里」，出问题时按单组排查方向就错了。
+    $bindByKey = [];
+    $gidSet = [];
+    foreach ($rows as $r) {
+        $gs = key_group_ids($r);
+        $bindByKey[(int)$r['id']] = $gs;
+        foreach ($gs as $g) {
+            $gidSet[$g] = true;
+        }
+    }
+    $groupNames = [];
+    if ($gidSet) {
+        $ids = array_keys($gidSet);
+        $ph = implode(',', array_fill(0, count($ids), '?'));
+        foreach (all('SELECT id, name FROM ' . tbl('groups') . " WHERE id IN ($ph)", $ids) as $g) {
+            $groupNames[(int)$g['id']] = (string)$g['name'];
+        }
+    }
+    view('admin_keys', ['title' => 'API Key 总览', 'rows' => $rows,
+        'bindByKey' => $bindByKey, 'groupNames' => $groupNames]);
 }
 
 /* ---------------- 系统级 API Key（2.7.0，超管） ---------------- */
@@ -1494,6 +1595,152 @@ function ctrl_admin_entry_edit(): void
 }
 
 /**
+ * 删除一个外链视频（2.8.2）。
+ *
+ * 权限跟着**条目所在分组**的写权限走，不看视频自己的 group_id：
+ * 视频只是条目的附件性质，判定依据应该是「你能不能改这条内容」。
+ * 单独开一个端点而不是塞进条目编辑表单的批量提交：视频是在**查看页**上
+ * 直接点「移除」的，那时用户并没有打开编辑表单。
+ */
+function ctrl_video_delete(): void
+{
+    if (!is_post()) {
+        http_response_code(405);
+        exit('只接受 POST');
+    }
+    $u = require_login();
+    csrf_check();
+    $id = (int)post('id');
+    $v = video_by_id($id);
+    if (!$v) {
+        flash('这个视频已经不存在了', 'err');
+        back(u());
+    }
+    $e = one('SELECT * FROM ' . tbl('entries') . ' WHERE id = ?', [(int)$v['entry_id']]);
+    if (!$e) {
+        // 条目没了，视频是孤儿，顺手清掉，不然会一直挂在分组里
+        video_delete($id);
+        flash('所属条目已删除，视频记录已清理', 'err');
+        back(u());
+    }
+    if (!can_write_group((int)$u['id'], (int)$e['group_id'])) {
+        http_response_code(403);
+        exit('403 没有该分组的写权限');
+    }
+    video_delete($id);
+    audit('delete_video', 'id=' . $id . ' entry=' . (int)$v['entry_id']);
+    flash('已移除');
+    $backUrl = post('back');
+    if ($backUrl !== '' && !preg_match('#^https?://#i', $backUrl)) {
+        // 只接受站内相对地址，避免被当成开放重定向
+        redirect(base_path() . '/' . ltrim($backUrl, '/'));
+    }
+    redirect(u('entry', ['id' => (int)$v['entry_id']]));
+}
+
+/**
+ * 分组复制 / 迁移给另一个用户（2.8.2）。
+ *
+ * 谁能用：
+ *   - 私有分组：只有归属人本人（他自己的东西，想给谁给谁）
+ *   - 共享分组：管理员
+ * 这份判定复用 can_rename_group()——「谁能改这个组的名字」和「谁能把这个组交出去」
+ * 是同一档权限（都是结构性变更），再写一套判定必然有一天不同步。
+ *
+ * 为什么复制给自己也允许：一个组用久了想拆成两个（比如「售后」拆成「退换」和「维修」），
+ * 复制一份再删掉不要的内容，比一条条重建快得多。所以「目标用户」允许等于自己。
+ */
+function ctrl_group_copy(): void
+{
+    $u = require_login();
+    $uid = (int)$u['id'];
+    $srcId = (int)get_q('id', post('id', '0'));
+    $src = group_by_id($srcId);
+    if (!$src) {
+        http_response_code(404);
+        exit('分组不存在');
+    }
+    if (!can_rename_group($uid, $srcId)) {
+        http_response_code(403);
+        exit('403 只有这个分组的归属人（或管理员）可以复制 / 迁移');
+    }
+
+    if (is_post()) {
+        csrf_check();
+        $mode = post('mode') === 'move' ? 'move' : 'copy';
+
+        /*
+         * 目标用户。用户在界面上填的是「对方的用户 ID」（u_xxxxxxxxxx），
+         * 不是内部自增 id——自增 id 可枚举，不该被当成对外标识。
+         * 留空表示给自己。
+         */
+        $codeIn = trim(post('target_uid'));
+        $target = null;
+        if ($codeIn !== '') {
+            $target = user_by_uid_code($codeIn);
+            if (!$target) {
+                flash('找不到用户 ID「' . $codeIn . '」，让对方在「账号」页复制自己的 ID 给你', 'err');
+                redirect(u('group_copy', ['id' => $srcId]));
+            }
+            if ((int)$target['status'] !== 1) {
+                flash('对方账号已被禁用，不能接收分组', 'err');
+                redirect(u('group_copy', ['id' => $srcId]));
+            }
+        }
+        $targetId = $target ? (int)$target['id'] : $uid;
+
+        // 目标名称：必填。私有分组要拼「对方昵称 · 名称」，共享分组直接用填的
+        $nameIn = nick_clean(post('name'));
+        if ($nameIn === '') {
+            flash('请填写新分组的名称', 'err');
+            redirect(u('group_copy', ['id' => $srcId]));
+        }
+        if ($targetId > 0) {
+            $nick = $target ? nick_of($target) : nick_of($u);
+            $fullName = nick_group_name($nick, $nameIn);
+        } else {
+            $fullName = mb_substr($nameIn, 0, 120, 'UTF-8');
+        }
+
+        $r = group_transfer($srcId, $mode, $targetId, $fullName, mb_substr(post('description'), 0, 480, 'UTF-8'), $uid);
+        if (!$r['ok']) {
+            flash('操作失败：' . $r['error'], 'err');
+            redirect(u('group_copy', ['id' => $srcId]));
+        }
+
+        $st = $r['stats'];
+        $detail = $st['entries'] . ' 条内容（含 ' . $st['versions'] . ' 个历史版本、'
+            . $st['links'] . ' 条文档关联、' . $st['attachments'] . ' 个附件、' . $st['videos'] . ' 个视频）';
+        $who = $target ? ('「' . nick_of($target) . '」') : '你自己';
+        if ($mode === 'move') {
+            flash('已迁移 ' . $detail . ' 给 ' . $who . '。原分组现在的内容是空的，'
+                . '这样引用它的 API Key 和成员关系不会失效。');
+        } else {
+            flash('已复制 ' . $detail . ' 给 ' . $who . '。两边的数据从此各自独立。');
+        }
+        $ng = group_by_id((int)$r['group_id']);
+        // 目标是别人时不要跳到对方的分组页（会 403），回自己的分组
+        if ($target && (int)$target['id'] !== $uid) {
+            redirect(u('g', ['slug' => $src['slug']]));
+        }
+        redirect($ng ? u('g', ['slug' => $ng['slug']]) : u());
+    }
+
+    view('group_copy', [
+        'title' => '复制 / 迁移分组',
+        'g' => $src,
+        'stats' => [
+            'entries'     => group_entry_count($srcId),
+            'attachments' => (int)val('SELECT COUNT(*) FROM ' . tbl('attachments') . ' WHERE group_id = ? AND status = 1', [$srcId], 0),
+            'videos'      => (int)val('SELECT COUNT(*) FROM ' . tbl('entry_videos') . ' WHERE group_id = ?', [$srcId], 0),
+            'members'     => (int)val('SELECT COUNT(*) FROM ' . tbl('group_user') . ' WHERE group_id = ?', [$srcId], 0),
+        ],
+        'myCode' => user_code($u),
+        'nick'   => nick_of($u),
+    ]);
+}
+
+/**
  * 条目编辑的共用实现。
  * $inAdmin=false 时按前台口径（can_write_group，管理员不额外放行）；
  * $inAdmin=true 时已在后台上下文里（admin_ctx 已打标），can_write_group 会自动全通。
@@ -1543,6 +1790,31 @@ function entry_edit_run(bool $inAdmin): void
             if ($data['kind'] === 'doc') {
                 $ids = array_filter(array_map('intval', (array)($_POST['links'] ?? [])));
                 save_doc_links($newId, $ids);
+            }
+            /*
+             * 外链视频（2.8.2）。
+             *
+             * 顺序很关键：新建条目时 $newId 是刚拿到的 id，必须**先存条目**才能挂视频
+             * ——video_add() 要按 entry_id 找到分组。这也解释了为什么编辑表单里的
+             * 视频区块不放在新条目创建之前。
+             *
+             * 移除与新增都在保存动作里一起处理，用户点一次「保存」就能把三件事
+             * （正文、视频增、视频删）都落地，不用来回跳。
+             */
+            foreach (array_filter(array_map('intval', (array)($_POST['video_del'] ?? []))) as $vid) {
+                $vv = video_by_id($vid);
+                // 只允许删这条条目自己的视频——否则改 A 条目时顺手把 B 条目的删了
+                if ($vv && (int)$vv['entry_id'] === (int)$newId) {
+                    video_delete($vid);
+                }
+            }
+            $vUrl = post('video_url');
+            if ($vUrl !== '') {
+                $vr = video_add((int)$newId, $vUrl, post('video_title'), (int)$u['id']);
+                if (!$vr['ok']) {
+                    flash('内容已保存，但视频没加上：' . $vr['error'], 'err');
+                    redirect(u($inAdmin ? 'admin_entry_edit' : 'entry_edit', ['id' => $newId]));
+                }
             }
             audit($e ? 'update_entry' : 'create_entry', 'id=' . $newId . ($inAdmin ? ' from=admin' : ''));
             flash('已保存');
@@ -1917,9 +2189,9 @@ function ctrl_admin_import(): void
     if (is_post()) {
         csrf_check();
         $mode = post('mode', 'builtin');
-        $groupName = post('group_name', '跨境电商');
+        $groupName = post('group_name', '导入数据');
         $username = post('username');
-        $source = post('source', '微信群 · Wayfair破浪远洋3群');
+        $source = post('source', '内置示例数据');
         $csv = '';
 
         if ($mode === 'builtin') {
