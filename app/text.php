@@ -238,6 +238,22 @@ function inline_md(string $t): string
     return $t;
 }
 
+/**
+ * 把用户输入的关键词转成「安全的 LIKE 子串模式」。
+ *
+ * 为什么必须有这一步：SQLite 的 LIKE 里 `%` 和 `_` 是通配符。用户搜
+ * 「50% 折扣」时 `%` 会变成「任意字符」，于是**全表命中**；搜 `_` 更糟，
+ * 它只匹配「任意一个字」，出现一堆莫名其妙的结果。参数化绑定只解决注入，
+ * 不解决通配符语义 —— 这是两件事，很容易被一起忽略。
+ *
+ * 转义符用 `\`（不用默认的 `!`，与 MySQL 习惯一致），三处一起改才对：
+ * 本函数的转义符、SQL 里的 `ESCAPE '\'`、以及调用方不要再自己拼 `%…%`。
+ */
+function like_term(string $q): string
+{
+    return '%' . str_replace(['\\', '%', '_'], ['\\\\', '\\%', '\\_'], $q) . '%';
+}
+
 /** 提要：优先定位查询词，截取上下文 */
 function snippet(string $body, string $query, int $len = 150): string
 {

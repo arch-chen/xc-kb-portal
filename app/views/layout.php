@@ -47,9 +47,16 @@ if ($curSlug !== '') {
       <span class="brand-text"><?= e(app_name()) ?></span>
     </a>
 
+    <?php /*
+      侧栏这个框是**全站**搜索（action → ?r=search）。
+      2.8.1 起分组页也有了自己的搜索框，两个框如果都从 ?q= 回填，
+      就会出现「左边写着『头程』、右边也写着『头程』」——一字不差却
+      一个是全站搜、一个是本组搜，用户根本分不清哪个词会作用到哪。
+      所以这里只在自己这条路由（search）上回填，分组页留空。
+    */ ?>
     <form class="side-search" action="<?= e(u('search')) ?>" method="get">
       <input type="hidden" name="r" value="search">
-      <input type="search" name="q" placeholder="搜索…" value="<?= e(get_q('q')) ?>">
+      <input type="search" name="q" placeholder="搜索…" value="<?= e($route === 'search' ? get_q('q') : '') ?>">
     </form>
 
     <div class="side-section">

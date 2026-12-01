@@ -343,6 +343,10 @@ a.who:hover { color: var(--text); text-decoration: none; }
 /* ============ 搜索页 ============ */
 .search-head { margin: 18px 0 4px; }
 .chips { display: flex; flex-wrap: wrap; gap: 7px; margin: 12px 0 18px; align-items: center; }
+/* 分组内搜索框（2.8.1）：紧贴 chips 上方，两者视觉上一组。
+   chips 自带 margin-top:12px，这里把上边距让给它，避免空出 24px。 */
+.group-search { margin-top: 14px; }
+.group-search + .chips { margin-top: 10px; }
 .chip {
   padding: 4px 12px; border-radius: 999px; border: 1px solid var(--border);
   font-size: 13px; color: var(--text-2); background: var(--panel);

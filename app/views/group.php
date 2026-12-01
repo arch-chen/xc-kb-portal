@@ -1,7 +1,14 @@
-<?php /** @var array $group @var array $rows @var array $pg @var string $kind @var bool $canWrite @var bool $canManage @var string $ownerNick @var string $baseName @var bool $isAdmin
- *  @var array $files @var int $fileTotal @var int $maxMb @var string $exts
+<?php /** @var array $group @var array $rows @var array $pg @var string $kind @var string $q @var bool $canWrite @var bool $canManage @var string $ownerNick @var string $baseName @var bool $isAdmin
+ *  @var array $files @var int $fileTotal @var int $fileHit @var int $entryTotal @var int $groupTotal @var int $maxMb @var string $exts
  */
 $isFileTab = ($kind === 'file');
+$gSlug = (string)$group['slug'];
+
+/**
+ * 页内所有链接都从这里拼，保证「关键词 + 标签 + 页码」三样不丢。
+ * u() 会把 '' 丢掉，所以 kind='' 自然退化成不带 kind 的地址（= 全部）。
+ */
+$link = fn(array $extra = []) => u('g', array_merge(['slug' => $gSlug, 'kind' => $kind, 'q' => $q], $extra));
 ?>
 <section class="page-head">
   <div>
@@ -21,13 +28,49 @@ $isFileTab = ($kind === 'file');
   <?php endif; ?>
 </section>
 
+<?php /*
+  分组内搜索（2.8.1）。
+
+  之前这一页只有下面那排 chips，进到一个几百条的分组后只能靠翻页找；
+  想搜必须先回全站搜索页、再手动选范围。这里就地放一个框，关键词天然
+  限定在当前分组。
+
+  action 必须是**不带查询串**的 index.php：GET 表单提交会整体替换查询串，
+  写 `u('g')`（= index.php?r=g）那个 r 会被浏览器丢掉，全靠下面这排
+  hidden 撑住。r / slug / kind 三样都得带，少一个就落到「分组不存在」
+  或者莫名其妙跳回「全部」标签。
+*/ ?>
+<section class="group-search">
+  <form class="big-search compact" action="<?= e(u('')) ?>" method="get" autocomplete="off">
+    <input type="hidden" name="r" value="g">
+    <input type="hidden" name="slug" value="<?= e($gSlug) ?>">
+    <?php if ($kind !== ''): ?><input type="hidden" name="kind" value="<?= e($kind) ?>"><?php endif; ?>
+    <input type="search" name="q" value="<?= e($q) ?>"
+           placeholder="<?= $isFileTab ? '搜索本组文件名…' : '搜索本组的问答和文档…' ?>">
+    <button class="btn primary" type="submit">搜索</button>
+    <?php if ($q !== ''): ?>
+      <a class="btn sm" href="<?= e(u('g', ['slug' => $gSlug, 'kind' => $kind])) ?>">清除</a>
+    <?php endif; ?>
+  </form>
+</section>
+
+<?php /*
+  有搜索词时 chips 不带数字。
+  踩过：带着词时「全部 0」和下面空状态的「还有 4 条其他内容」紧挨着出现，
+  两个数字（0 和 4）摆在一起，看着就像计数坏了。这两个数都各自正确
+  （0 = 命中数，4 = 本组总量），但同屏并列必然被读成矛盾。
+  搜索态下标签就是纯跳转，数字只在不搜索时才有意义。
+*/ ?>
 <div class="chips">
-  <a class="chip <?= $kind === '' ? 'on' : '' ?>" href="<?= e(u('g', ['slug' => $group['slug']])) ?>">全部 <?= (int)$pg['total'] ?></a>
-  <a class="chip <?= $kind === 'qa' ? 'on' : '' ?>" href="<?= e(u('g', ['slug' => $group['slug'], 'kind' => 'qa'])) ?>">问答</a>
-  <a class="chip <?= $kind === 'doc' ? 'on' : '' ?>" href="<?= e(u('g', ['slug' => $group['slug'], 'kind' => 'doc'])) ?>">文档</a>
-  <a class="chip <?= $isFileTab ? 'on' : '' ?>" href="<?= e(u('g', ['slug' => $group['slug'], 'kind' => 'file'])) ?>">
-    文件<?= $isFileTab && $fileTotal > 0 ? ' ' . (int)$fileTotal : '' ?>
+  <a class="chip <?= $kind === '' ? 'on' : '' ?>" href="<?= e($link(['kind' => '', 'p' => ''])) ?>">全部<?= $q === '' ? ' ' . (int)$entryTotal : '' ?></a>
+  <a class="chip <?= $kind === 'qa' ? 'on' : '' ?>" href="<?= e($link(['kind' => 'qa', 'p' => ''])) ?>">问答</a>
+  <a class="chip <?= $kind === 'doc' ? 'on' : '' ?>" href="<?= e($link(['kind' => 'doc', 'p' => ''])) ?>">文档</a>
+  <a class="chip <?= $isFileTab ? 'on' : '' ?>" href="<?= e($link(['kind' => 'file', 'p' => ''])) ?>">
+    文件<?= ($q === '' && $fileTotal > 0) ? ' ' . (int)$fileTotal : '' ?>
   </a>
+  <?php if ($q !== ''): ?>
+    <span class="chip scope">关键词：<?= e($q) ?></span>
+  <?php endif; ?>
 </div>
 
 <?php if ($isFileTab): ?>
@@ -75,14 +118,36 @@ $isFileTab = ($kind === 'file');
       <?php endif; ?>
     </p>
   </section>
-  <?php elseif (!$files): ?>
-    <div class="empty">
-      这个分组还没有文件。
-      <div class="empty-hint">你在本组没有写权限，联系分组创建者上传。</div>
-    </div>
   <?php endif; ?>
 
-  <?php if ($files): ?>
+  <?php /*
+    三种空状态要分清，否则用户以为文件丢了：
+    ① 本组一个文件都没有（$fileTotal=0）—— 和搜索无关；
+    ② 有关键词但没命中 —— 要说清「一共几个、词可能太窄」；
+    ③ 有命中 —— 正常出网格。
+    以前只有 ① 和 ③，搜不到时直接显示「这个分组还没有文件」，
+    在一个明明有 20 个文件的组里显示这句，人会以为数据被删了。
+  */ ?>
+  <?php if ($fileTotal === 0): ?>
+    <div class="empty">
+      这个分组还没有文件。
+      <?php if (!$canWrite): ?>
+        <div class="empty-hint">你在本组没有写权限，联系分组创建者上传。</div>
+      <?php endif; ?>
+    </div>
+  <?php elseif ($q !== '' && !$files): ?>
+    <div class="empty">
+      没有文件名包含「<?= e($q) ?>」的文件。
+      <div class="empty-hint">
+        本组一共有 <?= (int)$fileTotal ?> 个文件，试试更短的词（比如只输「报表」），
+        或者 <a href="<?= e(u('g', ['slug' => $gSlug, 'kind' => 'file'])) ?>">看全部文件</a>。
+      </div>
+    </div>
+  <?php else: ?>
+    <?php if ($q !== ''): ?>
+      <div class="result-meta">文件名含「<?= e($q) ?>」的有 <?= (int)$fileHit ?> 个</div>
+    <?php endif; ?>
+
     <div class="file-grid">
       <?php foreach ($files as $f):
         $fe = strtolower((string)$f['ext']);
@@ -124,19 +189,41 @@ $isFileTab = ($kind === 'file');
         <?php for ($i = 1; $i <= $pg['pages']; $i++): ?>
           <?php if ($i === 1 || $i === $pg['pages'] || abs($i - $pg['page']) <= 2): ?>
             <a class="page <?= $i === $pg['page'] ? 'on' : '' ?>"
-               href="<?= e(u('g', ['slug' => $group['slug'], 'kind' => 'file', 'p' => $i])) ?>"><?= $i ?></a>
+               href="<?= e($link(['p' => $i])) ?>"><?= $i ?></a>
+          <?php elseif (abs($i - $pg['page']) === 3): ?>
+            <span class="page-gap">…</span>
           <?php endif; ?>
         <?php endfor; ?>
       </nav>
     <?php endif; ?>
-  <?php elseif ($canWrite): ?>
-    <div class="empty">这个分组还没有文件，用上面的框上传第一个。</div>
   <?php endif; ?>
 
 <?php else: ?>
-  <?php /* ==================== 问答 / 文档标签（原样） ==================== */ ?>
+  <?php /* ==================== 问答 / 文档标签 ==================== */ ?>
 
-  <?php if (!$rows): ?>
+  <?php if ($q !== '' && !$rows): ?>
+    <?php /* 词没命中，但分组里是有内容的 —— 必须与「分组是空的」区分开 */ ?>
+    <div class="empty">
+      没有找到和「<?= e($q) ?>」相关的内容。
+      <div class="empty-hint">
+        <?php if ($entryTotal > 0): ?>
+          <?php /* 整个分组有命中，但当前这个标签里没有（例如词只出现在文档里，而看的是问答） */ ?>
+          「<?= e($q) ?>」在本组的<?= $kind === 'doc' ? '文档' : '问答' ?>里没有命中，
+          换个标签看看能找到 <?= (int)$entryTotal ?> 条，或者
+          <a href="<?= e($link(['kind' => '', 'p' => ''])) ?>">看全部</a>。
+        <?php elseif ($groupTotal > 0): ?>
+          这个分组里还有 <?= (int)$groupTotal ?> 条其他内容，试试更短的词（中文输片段就行，
+          比如「库存」「类目」），或者
+          <a href="<?= e(u('g', ['slug' => $gSlug, 'kind' => $kind])) ?>">看全部 <?= (int)$groupTotal ?> 条</a>。
+        <?php else: ?>
+          这个分组还没有内容。
+          <?php if ($canWrite): ?>
+            <a href="<?= e(u('entry_edit', ['gid' => $group['id']])) ?>">新建第一条</a>
+          <?php endif; ?>
+        <?php endif; ?>
+      </div>
+    </div>
+  <?php elseif (!$rows): ?>
     <div class="empty">
       这个分组还没有内容。
       <?php if ($canWrite): ?>
@@ -144,14 +231,18 @@ $isFileTab = ($kind === 'file');
       <?php endif; ?>
     </div>
   <?php else: ?>
+    <?php if ($q !== ''): ?>
+      <div class="result-meta">找到 <?= (int)$pg['total'] ?> 条和「<?= e($q) ?>」相关的内容</div>
+    <?php endif; ?>
+
     <div class="list">
       <?php foreach ($rows as $r): ?>
         <a class="list-row" href="<?= e(u($r['kind'] === 'doc' ? 'doc' : 'entry', ['id' => $r['id']])) ?>">
           <span class="tag <?= e($r['kind']) ?>"><?= $r['kind'] === 'doc' ? '文档' : '问答' ?></span>
           <span class="list-title">
-            <?= e($r['title'] ?: mb_substr((string)$r['question'], 0, 60, 'UTF-8')) ?>
+            <?= highlight(e($r['title'] ?: mb_substr((string)$r['question'], 0, 60, 'UTF-8')), $q) ?>
             <?php if ($r['kind'] === 'qa' && $r['question'] !== '' && $r['title'] !== $r['question']): ?>
-              <em class="list-sub"><?= e(mb_substr((string)$r['question'], 0, 70, 'UTF-8')) ?></em>
+              <em class="list-sub"><?= highlight(e(mb_substr((string)$r['question'], 0, 70, 'UTF-8')), $q) ?></em>
             <?php endif; ?>
           </span>
           <span class="list-time"><?= e(human_date($r['updated_at'])) ?></span>
@@ -164,7 +255,9 @@ $isFileTab = ($kind === 'file');
         <?php for ($i = 1; $i <= $pg['pages']; $i++): ?>
           <?php if ($i === 1 || $i === $pg['pages'] || abs($i - $pg['page']) <= 2): ?>
             <a class="page <?= $i === $pg['page'] ? 'on' : '' ?>"
-               href="<?= e(u('g', ['slug' => $group['slug'], 'kind' => $kind, 'p' => $i])) ?>"><?= $i ?></a>
+               href="<?= e($link(['p' => $i])) ?>"><?= $i ?></a>
+          <?php elseif (abs($i - $pg['page']) === 3): ?>
+            <span class="page-gap">…</span>
           <?php endif; ?>
         <?php endfor; ?>
       </nav>

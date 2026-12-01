@@ -765,8 +765,9 @@ function sysinfo_users(int $limit = 200, int $offset = 0, string $q = ''): array
     $where = '';
     $p = [];
     if ($q !== '') {
-        $where = ' WHERE username LIKE ? OR display_name LIKE ? OR email LIKE ?';
-        $like = '%' . $q . '%';
+        // ESCAPE 见 text.php like_term()：不转义 % 时搜「50%」会列出全部用户
+        $where = " WHERE username LIKE ? ESCAPE '\\' OR display_name LIKE ? ESCAPE '\\' OR email LIKE ? ESCAPE '\\'";
+        $like = like_term($q);
         $p = [$like, $like, $like];
     }
     $total = (int)val('SELECT COUNT(*) FROM ' . tbl('users') . $where, $p, 0);

@@ -608,9 +608,50 @@ function ctrl_group(): void
     $kind = in_array(get_q('kind'), ['qa', 'doc', 'file'], true) ? get_q('kind') : '';
     $page = max(1, (int)get_q('p', '1'));
     $per = 30;
-    $where = 'status = 1 AND group_id = ?';
-    $p = [(int)$g['id']];
-    if ($kind !== '' && $kind !== 'file') {
+
+    /**
+     * 分组内搜索（2.8.1）。
+     *
+     * 分组页原来只有标签页、没有搜索入口 —— 用户点进一个几百条的分组后
+     * 只能靠翻页找，而全站搜索又必须先知道去哪搜。这里就地放一个搜索框，
+     * 关键词**限定在当前分组**（chips 的问答/文档筛选也跟着生效）。
+     *
+     * 用 LIKE 而不是 search_entries()：后者是全站级检索（二字组索引 +
+     * 覆盖率排序），为一个分组的多则几百条做排序加权是过度设计，且它的
+     * 返回结构不带分页总数的一致性保证。这里用「问题/标题/正文 LIKE」
+     * 已经够用，且能天然和 kind 过滤、分页拼在一条 SQL 里。
+     * 注意三处都要 match：只查 title 会漏掉「问题在 question 字段」的问答。
+     */
+    $q = trim(get_q('q'));
+    $q = mb_substr($q, 0, 80, 'UTF-8');
+    $hasQ = $q !== '';
+    // like_term() 负责转义 % 与 _：不转义时搜「50%」会命中全表（见 text.php）
+    $like = like_term($q);
+    $kw = $hasQ ? " AND (question LIKE ? ESCAPE '\\' OR title LIKE ? ESCAPE '\\' OR body LIKE ? ESCAPE '\\')" : '';
+    $kwP = $hasQ ? [$like, $like, $like] : [];
+
+    /**
+     * chips 上的数字跟着关键词走（当成分面计数），但空状态的提示需要
+     * 「不带词的总数」——所以要单独算一个 $groupTotal。
+     *
+     * 踩过的坑：chip 用 $pg['total'] 时，切到「文件」标签后 $pg 被换成分页文件
+     * 结果，于是「全部」chip 显示的是文件数 —— 明明是问答条数。现在条目数只在
+     * 一处算：entries 表（status=1 + 本组）+ 关键词，不含 kind。
+     */
+    $groupTotal = (int)val(
+        'SELECT COUNT(*) FROM ' . tbl('entries') . ' WHERE status = 1 AND group_id = ?',
+        [(int)$g['id']],
+        0
+    );
+    $entryTotal = (int)val(
+        'SELECT COUNT(*) FROM ' . tbl('entries') . ' WHERE status = 1 AND group_id = ?' . $kw,
+        array_merge([(int)$g['id']], $kwP),
+        0
+    );
+
+    $where = 'status = 1 AND group_id = ?' . $kw;
+    $p = array_merge([(int)$g['id']], $kwP);
+    if ($kind === 'qa' || $kind === 'doc') {
         $where .= ' AND kind = ?';
         $p[] = $kind;
     }
@@ -619,71 +660,65 @@ function ctrl_group(): void
     $rows = all('SELECT * FROM ' . tbl('entries') . ' WHERE ' . $where
         . ' ORDER BY updated_at DESC, id DESC LIMIT ' . $per . ' OFFSET ' . $pg['offset'], $p);
 
-    /* ---------- 分组文件（2.8.0）：上传 + 列表 ---------- */
-    $canWrite = can_write_group((int)$u['id'], (int)$g['id']);
-    $fileErr = '';
-    $fileOk = '';
-    if (is_post() && post('action') === 'file_upload') {
-        csrf_check();
-        if (!$canWrite) {
-            $fileErr = '你在本组没有写权限，不能上传文件';
-        } else {
-            $f = $_FILES['file'] ?? null;
-            if (!is_array($f) || (int)($f['error'] ?? UPLOAD_ERR_NO_FILE) === UPLOAD_ERR_NO_FILE) {
-                $fileErr = '没有选择文件';
-            } else {
-                try {
-                    // entry_id 传 null：这是分组级文件，不挂在任何一条问答上
-                    $r = file_store((int)$g['id'], null, $f, (int)$u['id']);
-                    $fileOk = '已上传：' . (string)($r['attachment']['name'] ?? '文件')
-                        . ($r['reused'] ? '（同组已有相同文件，直接复用）' : '');
-                    if (!empty($r['warnings'])) {
-                        $fileErr = '部分存储平台写入失败：' . implode('；', $r['warnings']);
-                    }
-                    audit('file_upload', 'group=' . $g['id'] . ' att=' . (int)($r['attachment']['id'] ?? 0));
-                } catch (Throwable $e) {
-                    $fileErr = $e->getMessage();
-                }
-            }
-        }
-        // POST 后重定向，避免刷新重复上传
-        if ($fileErr !== '') {
-            flash($fileErr, 'err');
-        } elseif ($fileOk !== '') {
-            flash($fileOk);
-        }
-        redirect(u('g', ['slug' => $g['slug'], 'kind' => 'file']));
-    }
-
-    /* 文件列表：只在看「文件」标签时查，省一次全表扫 */
+    /* ---------- 分组文件（2.8.0）：列表 ---------- */
+    /*
+     * 上传处理在上面（必须排在通吃式 if (is_post()) 之前）。这里只查列表。
+     * 历史上这里还留着一整段「再处理一次 file_upload」的代码 —— 因为上面
+     * 那段已经 flash + redirect 掉了，永远走不到，纯死代码。已删除：
+     * 留着最危险的地方是「以后有人以为上传逻辑在这里」而改错副本。
+     */
     $files = [];
     $fileTotal = 0;
+    $fileHit = 0;
     if ($kind === 'file') {
+        /**
+         * 文件标签也能搜（2.8.1）。这里只有一个可搜字段「文件名」——
+         * 附件没有正文，硬要拿 MIME 去 match 只会出现「搜 png 出来一堆图」。
+         * $fileTotal 是「本组文件总数」（不带关键词，给 chips 用），
+         * $fileHit 才是「命中关键词的条数」（给空状态提示用）。
+         *
+         * 条件串统一带 a. 前缀，count 与取列表**共用同一份** $fwhere ——
+         * 两边各写一遍必错（曾经试过 str_replace 给列表拼前缀，结果把
+         * `AND (name LIKE ?` 改成了 `AND a.(name LIKE ?`，语法直接崩）。
+         */
+        $fwhere = 'a.group_id = ? AND a.status = 1';
+        $fp = [(int)$g['id']];
+        if ($hasQ) {
+            $fwhere .= " AND (a.name LIKE ? ESCAPE '\\' OR a.ext LIKE ? ESCAPE '\\')";
+            $fp[] = $like;
+            $fp[] = $like;
+        }
         $fileTotal = (int)val(
             'SELECT COUNT(*) FROM ' . tbl('attachments') . ' WHERE group_id = ? AND status = 1',
             [(int)$g['id']],
             0
         );
-        $pgFile = paginate($fileTotal, $per, $page);
+        $fileHit = (int)val(
+            'SELECT COUNT(*) FROM ' . tbl('attachments') . ' a WHERE ' . $fwhere,
+            $fp,
+            0
+        );
+        $pg = paginate($fileHit, $per, $page);
         $files = all(
             'SELECT a.*, u.display_name AS uploader, u.username AS uploader_name
              FROM ' . tbl('attachments') . ' a
              LEFT JOIN ' . tbl('users') . ' u ON u.id = a.created_by
-             WHERE a.group_id = ? AND a.status = 1
-             ORDER BY a.id DESC LIMIT ' . $per . ' OFFSET ' . $pgFile['offset'],
-            [(int)$g['id']]
+             WHERE ' . $fwhere . '
+             ORDER BY a.id DESC LIMIT ' . $per . ' OFFSET ' . $pg['offset'],
+            $fp
         );
-        $pg = $pgFile;
     }
 
     view('group', [
         'title' => $g['name'], 'group' => $g, 'rows' => $rows, 'pg' => $pg, 'kind' => $kind,
+        'q' => $q,
         'canWrite' => $canWrite,
         'canManage' => $canManage,
         'ownerNick' => $ownerNick,
         'isAdmin' => is_admin($u),
         'baseName' => $owner > 0 ? group_base_of((string)$g['name'], $ownerNick) : (string)$g['name'],
-        'files' => $files, 'fileTotal' => $fileTotal,
+        'files' => $files, 'fileTotal' => $fileTotal, 'fileHit' => $fileHit,
+        'entryTotal' => $entryTotal, 'groupTotal' => $groupTotal,
         'maxMb' => file_max_mb(), 'exts' => implode(', ', file_allowed_ext()),
     ]);
 }
@@ -1428,9 +1463,10 @@ function ctrl_admin_content(): void
         $p[] = $kind;
     }
     if ($q !== '') {
-        $where .= ' AND (title LIKE ? OR question LIKE ?)';
-        $p[] = '%' . $q . '%';
-        $p[] = '%' . $q . '%';
+        // ESCAPE 见 text.php like_term()：不转义 % 的话搜「50%」会命中全表
+        $where .= " AND (title LIKE ? ESCAPE '\\' OR question LIKE ? ESCAPE '\\')";
+        $p[] = like_term($q);
+        $p[] = like_term($q);
     }
     $page = max(1, (int)get_q('p', '1'));
     $per = 20;

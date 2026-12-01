@@ -55,9 +55,10 @@ function search_entries(string $query, array $groupIds, string $kind = '', int $
 
     // 召回为空时退回 LIKE（极短查询或拼音式输入）
     if (!$hits) {
-        $like = '%' . $query . '%';
+        // like_term() 转义 % 与 _，否则搜「50%」在这里会变成全表命中
+        $like = like_term($query);
         $sql = "SELECT e.id AS eid FROM " . tbl('entries') . " e
-                WHERE $baseWhere AND (e.title LIKE ? OR e.question LIKE ? OR e.body LIKE ?)";
+                WHERE $baseWhere AND (e.title LIKE ? ESCAPE '\\' OR e.question LIKE ? ESCAPE '\\' OR e.body LIKE ? ESCAPE '\\')";
         try {
             foreach (all($sql, array_merge($params, [$like, $like, $like])) as $r) {
                 $hits[(int)$r['eid']] = 1;
