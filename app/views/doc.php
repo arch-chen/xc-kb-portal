@@ -19,7 +19,7 @@ $inAdmin = $inAdmin ?? false;
   <span class="crumb-cur">文档</span>
 </div>
 
-<div class="doc-layout">
+<div class="doc-layout<?= count($items) > 1 ? '' : ' no-toc' ?>">
   <?php if (count($items) > 1): ?>
     <nav class="doc-toc">
       <div class="toc-title">本文目录</div>

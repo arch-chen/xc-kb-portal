@@ -32,6 +32,8 @@ $routes = [
     'g'            => 'ctrl_group',
     'entry'        => 'ctrl_entry',
     'doc'          => 'ctrl_doc',
+    // 文件预览（2.8.0）：?r=view&id=附件id
+    'view'         => 'ctrl_view',
     'keys'         => 'ctrl_keys',
     'docs'         => 'ctrl_docs',
     'key_reveal'   => 'ctrl_key_reveal',

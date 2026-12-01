@@ -371,22 +371,95 @@ function storage_require_space(int $needBytes): void
     }
 }
 
-/** 上传限额（MB） */
+/**
+ * 上传限额（MB）。
+ *
+ * 取「后台设置」与「PHP 的 upload_max_filesize / post_max_size」三者的最小值。
+ * 只报后台设置会误导用户：设了 50MB 但 PHP 只允许 2MB 时，页面写着 50MB、
+ * 传上去却静默失败（PHP 直接丢掉整个 POST，$_FILES 里连 error 都没有）。
+ * 页面提示必须说真话，否则用户会反复重试一个不可能成功的操作。
+ */
 function file_max_mb(): int
 {
     $mb = (int)setting_get('file_max_mb', '20');
-    return $mb > 0 ? min($mb, 200) : 20;
+    $want = $mb > 0 ? min($mb, 200) : 20;
+
+    $ini = static function (string $key): int {
+        $v = trim((string)ini_get($key));
+        if ($v === '' || $v === '0') {
+            return 0; // 0 / 空 = 不限制
+        }
+        $unit = strtolower(substr($v, -1));
+        $num = (float)$v;
+        return (int)match ($unit) {
+            'g' => $num * 1024,
+            'm' => $num,
+            'k' => $num / 1024,
+            default => $num / 1048576,
+        };
+    };
+
+    $caps = array_filter([$ini('upload_max_filesize'), $ini('post_max_size')], fn($x) => $x > 0);
+    if ($caps) {
+        $want = min($want, min($caps));
+    }
+    return max(1, $want);
 }
 
-/** 允许的扩展名。刻意不含 svg（可内嵌脚本）、html、php、js 这类可执行/可提权格式 */
+/**
+ * 允许的扩展名。
+ *
+ * 安全边界（重要）：
+ *   **绝不收** svg（可内嵌脚本）、html/htm（存储型 XSS 经典载体）、
+ *   php/phtml/phar 这类会**被服务器执行**的格式。
+ *
+ *   为什么不收 .php：文件虽然落在 storage/ 下并有 .htaccess 保护，但用户可能
+ *   把 storage 目录放到 web 根以内、或换个没配 nginx 规则的服务器 —— 那时
+ *   一个 .php 就是现成的 webshell。这条不能靠"部署时记得配规则"来兜，
+ *   必须在入口就拒。
+ *
+ *   同理 js/css/py 这些"只是文本但能被执行/被引用"的格式也不收上传。
+ *   想看代码请用「新建文档」粘贴，或者让管理员用系统 Key 读源码文件。
+ *
+ * 2.8.0 补的是**文档/数据/媒体**类：知识库就是攒资料的地方，
+ * 白名单太窄会把功能做成摆设。新增项都验证过「浏览器拿到只会下载或当纯文本」。
+ */
 function file_allowed_ext(): array
 {
     return [
-        'jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp', 'ico',
-        'pdf', 'txt', 'md', 'csv',
-        'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx',
-        'zip', 'rar', '7z',
-        'mp4', 'mov', 'mp3', 'wav',
+        // 图片（不含 svg）
+        'jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp', 'ico', 'tiff', 'tif',
+        // 文档
+        'pdf', 'txt', 'md', 'markdown', 'rtf',
+        'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'odt', 'ods', 'odp',
+        // 数据 / 配置（都是纯数据，不含可执行语义）
+        'csv', 'tsv', 'json', 'xml', 'yml', 'yaml', 'toml', 'ini', 'conf', 'log', 'sql',
+        // 压缩包
+        'zip', 'rar', '7z', 'tar', 'gz',
+        // 音视频
+        'mp4', 'mov', 'webm', 'avi', 'mkv',
+        'mp3', 'wav', 'ogg', 'm4a', 'flac', 'aac',
+    ];
+}
+
+/**
+ * 只能「预览」不能「上传」的扩展名。
+ *
+ * 这些是源码/标记语言：作为资料看是合理的，但让它们进存储就是给自己埋雷
+ * （.php 被当脚本执行、.js 被当模块加载、.html 直接渲染出脚本）。
+ * 预览走 ?r=view 且文本一律 e() 转义，所以"看"是安全的；
+ * 但"存"不安全，因此 upload 拒收。
+ *
+ * 实际用法：file_allowed_ext() 是上传白名单，本函数是 preview_kind() 的补充。
+ */
+function file_preview_only_ext(): array
+{
+    return [
+        'php', 'phtml', 'js', 'mjs', 'ts', 'css', 'scss', 'sass', 'less',
+        'html', 'htm', 'xhtml', 'svg',
+        'py', 'rb', 'go', 'rs', 'java', 'c', 'h', 'cpp', 'hpp', 'cs',
+        'sh', 'bash', 'bat', 'cmd', 'ps1',
+        'vue', 'jsx', 'tsx', 'lua', 'pl', 'r', 'swift', 'kt',
     ];
 }
 
@@ -396,24 +469,64 @@ function file_mime_by_ext(string $ext): string
     $map = [
         'jpg' => 'image/jpeg', 'jpeg' => 'image/jpeg', 'png' => 'image/png', 'gif' => 'image/gif',
         'webp' => 'image/webp', 'bmp' => 'image/bmp', 'ico' => 'image/x-icon',
+        'tiff' => 'image/tiff', 'tif' => 'image/tiff',
         'pdf' => 'application/pdf',
-        'txt' => 'text/plain; charset=utf-8', 'md' => 'text/plain; charset=utf-8', 'csv' => 'text/csv; charset=utf-8',
+        'txt' => 'text/plain; charset=utf-8', 'md' => 'text/plain; charset=utf-8',
+        'markdown' => 'text/plain; charset=utf-8', 'log' => 'text/plain; charset=utf-8',
+        'csv' => 'text/csv; charset=utf-8', 'tsv' => 'text/tab-separated-values; charset=utf-8',
+        'json' => 'application/json; charset=utf-8', 'xml' => 'application/xml; charset=utf-8',
+        'yml' => 'text/yaml; charset=utf-8', 'yaml' => 'text/yaml; charset=utf-8',
+        'toml' => 'text/plain; charset=utf-8', 'ini' => 'text/plain; charset=utf-8',
+        'conf' => 'text/plain; charset=utf-8', 'sql' => 'text/plain; charset=utf-8',
+        'rtf' => 'application/rtf',
         'doc' => 'application/msword',
         'docx' => 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
         'xls' => 'application/vnd.ms-excel',
         'xlsx' => 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
         'ppt' => 'application/vnd.ms-powerpoint',
         'pptx' => 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+        'odt' => 'application/vnd.oasis.opendocument.text',
+        'ods' => 'application/vnd.oasis.opendocument.spreadsheet',
+        'odp' => 'application/vnd.oasis.opendocument.presentation',
         'zip' => 'application/zip', 'rar' => 'application/vnd.rar', '7z' => 'application/x-7z-compressed',
-        'mp4' => 'video/mp4', 'mov' => 'video/quicktime', 'mp3' => 'audio/mpeg', 'wav' => 'audio/wav',
+        'tar' => 'application/x-tar', 'gz' => 'application/gzip',
+        'mp4' => 'video/mp4', 'mov' => 'video/quicktime', 'webm' => 'video/webm',
+        'avi' => 'video/x-msvideo', 'mkv' => 'video/x-matroska',
+        'mp3' => 'audio/mpeg', 'wav' => 'audio/wav', 'ogg' => 'audio/ogg',
+        'm4a' => 'audio/mp4', 'flac' => 'audio/flac', 'aac' => 'audio/aac',
+        // 源码：显式给 text/plain，避免浏览器把 .js 当脚本执行、.xml 当文档渲染
+        'php' => 'text/plain; charset=utf-8', 'js' => 'text/plain; charset=utf-8',
+        'ts' => 'text/plain; charset=utf-8', 'css' => 'text/plain; charset=utf-8',
+        'scss' => 'text/plain; charset=utf-8', 'py' => 'text/plain; charset=utf-8',
+        'rb' => 'text/plain; charset=utf-8', 'go' => 'text/plain; charset=utf-8',
+        'rs' => 'text/plain; charset=utf-8', 'java' => 'text/plain; charset=utf-8',
+        'c' => 'text/plain; charset=utf-8', 'h' => 'text/plain; charset=utf-8',
+        'cpp' => 'text/plain; charset=utf-8', 'hpp' => 'text/plain; charset=utf-8',
+        'cs' => 'text/plain; charset=utf-8', 'sh' => 'text/plain; charset=utf-8',
+        'bat' => 'text/plain; charset=utf-8', 'ps1' => 'text/plain; charset=utf-8',
+        'vue' => 'text/plain; charset=utf-8', 'jsx' => 'text/plain; charset=utf-8',
+        'tsx' => 'text/plain; charset=utf-8',
     ];
     return $map[$ext] ?? 'application/octet-stream';
 }
 
-/** 这些扩展名在浏览器里可以直接看，其余强制下载 */
+/**
+ * 这些扩展名在浏览器里可以直接看（inline），其余强制下载。
+ *
+ * 只有「浏览器能安全渲染」的才放进来：图片、PDF、纯文本、音视频。
+ * office 文档刻意不放 —— 浏览器拿到 docx 只会弹下载，写 inline 反而
+ * 让 Content-Disposition 与实际行为不一致。预览走 ?r=view 单独渲染。
+ * 源码类不放 inline：虽然给了 text/plain，但老浏览器（IE 时代）仍可能
+ * 按扩展名执行，强制下载最稳。
+ */
 function file_inline_ext(): array
 {
-    return ['jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp', 'ico', 'pdf', 'txt', 'md', 'mp4', 'mov', 'mp3', 'wav'];
+    return [
+        'jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp', 'ico', 'tiff', 'tif',
+        'pdf',
+        'txt', 'md', 'markdown', 'log', 'csv', 'tsv',
+        'mp4', 'mov', 'webm', 'mp3', 'wav', 'ogg', 'm4a',
+    ];
 }
 
 // 驱动实现（一个平台一个文件，放在 app/drivers/）

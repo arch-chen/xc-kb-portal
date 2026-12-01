@@ -111,7 +111,30 @@ if ($curSlug !== '') {
     </div>
   </aside>
 
-  <main class="main<?= $route === 'agent' ? ' main-agent' : '' ?>">
+  <?php
+  /*
+   * 阅读类页面给 main 加内容栏类，把「宽窄打架」收成一条。
+   *
+   * 踩过的坑：用户报「页面中的信息严重偏左，右边空了很多」。量下来不是
+   * 「没居中」—— 正文 .prose 有 78ch 护栏且已经 margin-inline:auto，在
+   * .entry 里确实是居中的。真正刺眼的是**同一页上宽度打架**：
+   *   · 正文 78ch ≈ 643px（1920 屏上只占 33%）
+   *   · 下面「历史版本」面板却是满宽 1584px
+   *   · 面包屑又贴在最左
+   * 三块左边缘各在一边，看着就像排版坏了。修法是整页收进统一内容栏，
+   * 栏内所有块同宽同左边缘，剩下的空白左右均分。
+   *
+   * 文档页单独一档：它是「目录 200px + 正文」双列，压到 812 会太挤。
+   */
+  $readingRoutes = ['entry', 'view'];
+  $isReading = in_array($route, $readingRoutes, true);
+  $isDoc = $route === 'doc';
+  $mainClass = 'main'
+      . ($route === 'agent' ? ' main-agent' : '')
+      . ($isReading ? ' main-reading' : '')
+      . ($isDoc ? ' main-doc' : '');
+  ?>
+  <main class="<?= e($mainClass) ?>">
     <div class="topbar">
       <button class="menu-btn" type="button" id="menuBtn" aria-label="菜单">☰</button>
       <a class="who" href="<?= e(u('account')) ?>" title="账户设置"><?= e($u ? ($u['display_name'] ?: $u['username']) : '未登录') ?><?= $isAdmin ? ' · 管理员' : '' ?></a>

@@ -534,6 +534,86 @@ function storage_stats(): array
     ];
 }
 
+/**
+ * 存储容量（2.8.0）：已用 / 总容量 / 剩余 / 百分比。
+ *
+ * 总容量从哪来？三处依次尝试，取第一个有值的：
+ *   1. 本地磁盘驱动：直接读 `disk_total_space()` —— 这是唯一「真实」的数字。
+ *   2. 后台手工填的配额 `storage_quota_gb`：云存储（S3/OSS/COS…）拿不到账号
+ *      总容量（各家 API 都不给），只能让管理员照账单上的套餐额度填一个数。
+ *   3. 都没有 → quota=0，页面只显示「已用」，不画进度条，也不编一个假上限。
+ *
+ * 「已用」统计的是 attachments.size 之和（逻辑数据量），不是各平台副本之和。
+ * 副本是冗余，全算进去会让人误以为超了配额——用户关心的是"我存了多少东西"。
+ */
+function storage_capacity(): array
+{
+    $used = (int)val('SELECT COALESCE(SUM(size),0) FROM ' . tbl('attachments') . ' WHERE status = 1', [], 0);
+    $files = (int)val('SELECT COUNT(*) FROM ' . tbl('attachments') . ' WHERE status = 1', [], 0);
+
+    // 1) 本地磁盘：找启用的 local 驱动，读它的 root 所在分区
+    $diskTotal = 0;
+    $diskFree = 0;
+    $diskPath = '';
+    foreach (storage_providers(true) as $p) {
+        if ((string)$p['driver'] !== 'local') {
+            continue;
+        }
+        $cfg = provider_config($p);
+        $root = (string)($cfg['root'] ?? 'storage/uploads');
+        $abs = str_starts_with($root, '/') || preg_match('#^[A-Za-z]:#', $root)
+            ? $root
+            : BASE_PATH . '/' . ltrim($root, '/');
+        // 目录可能还没建，往上找到第一个存在的父目录，否则 disk_* 返回 false
+        $probe = $abs;
+        $guard = 0;
+        while ($probe !== '' && !is_dir($probe) && $guard++ < 12) {
+            $parent = dirname($probe);
+            if ($parent === $probe) {
+                break;
+            }
+            $probe = $parent;
+        }
+        $t = @disk_total_space($probe);
+        $f = @disk_free_space($probe);
+        if ($t !== false && $t > 0) {
+            $diskTotal = (int)$t;
+            $diskFree = $f !== false ? (int)$f : 0;
+            $diskPath = $abs;
+            break;
+        }
+    }
+
+    // 2) 手工配额
+    $quotaGb = (float)setting_get('storage_quota_gb', '0');
+    $quota = $quotaGb > 0 ? (int)round($quotaGb * 1073741824) : 0;
+
+    /**
+     * 哪个上限算「总容量」：手工配额优先于磁盘。
+     * 理由：管理员填配额就是因为「磁盘 500G 但只买给知识库 20G」，
+     * 这时候展示 500G 会让人以为还很空，配额才是他要盯的线。
+     */
+    $total = $quota > 0 ? $quota : $diskTotal;
+    $source = $quota > 0 ? 'quota' : ($diskTotal > 0 ? 'disk' : 'none');
+
+    // 百分比：分母是 0 时给 -1，前端据此不画进度条（0% 会误导成"完全没用"）
+    $percent = $total > 0 ? min(100.0, round($used / $total * 100, 1)) : -1.0;
+
+    return [
+        'used' => $used,
+        'files' => $files,
+        'total' => $total,
+        'quota' => $quota,
+        'source' => $source,
+        'percent' => $percent,
+        'free' => $total > 0 ? max(0, $total - $used) : 0,
+        'disk_total' => $diskTotal,
+        'disk_free' => $diskFree,
+        'disk_path' => $diskPath,
+        'warn' => $percent >= 90,
+    ];
+}
+
 /** 全部分组的最近附件（后台「全部」视图用） */
 function attachments_recent(int $limit = 200): array
 {

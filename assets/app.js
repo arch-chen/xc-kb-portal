@@ -470,3 +470,98 @@
   });
   sync();
 })();
+
+/* ============ 分组文件上传（2.8.0） ============
+   目标很小：把「选了哪个文件」显示出来、按大小做个前端预检、支持拖拽。
+   不在这里做分片上传或进度条 —— 这些文件最大也就几十 MB，
+   一个普通 form post 足够，少一层 JS 就少一处失败点。
+   JS 全挂掉也能正常上传（input 是 required，浏览器自带校验）。 */
+(function () {
+  var form = document.getElementById('uploadForm');
+  if (!form) return;
+  var input = document.getElementById('fileInput');
+  var zone = document.getElementById('dropZone');
+  var picked = document.getElementById('uploadPicked');
+  var submit = document.getElementById('uploadSubmit');
+  if (!input || !zone) return;
+
+  var maxMb = parseInt(form.getAttribute('data-max-mb') || '0', 10) ||
+    (function () {
+      // 从提示文案里读上限，避免再埋一个 data 属性
+      var el = zone.querySelector('.drop-hint');
+      var m = el && el.textContent.match(/(\d+)\s*MB/);
+      return m ? parseInt(m[1], 10) : 0;
+    })();
+
+  function human(n) {
+    if (n >= 1048576) return (n / 1048576).toFixed(1) + ' MB';
+    if (n >= 1024) return (n / 1024).toFixed(1) + ' KB';
+    return n + ' B';
+  }
+
+  function refresh() {
+    var f = input.files && input.files[0];
+    if (!f) {
+      if (picked) picked.hidden = true;
+      if (submit) submit.disabled = true;
+      return;
+    }
+    var nameEl = picked && picked.querySelector('.upload-picked-name');
+    var sizeEl = picked && picked.querySelector('.upload-picked-size');
+    if (nameEl) nameEl.textContent = f.name;
+    if (sizeEl) {
+      if (maxMb > 0 && f.size > maxMb * 1048576) {
+        sizeEl.textContent = human(f.size) + '（超过 ' + maxMb + ' MB 上限，请换一个）';
+        sizeEl.classList.add('err');
+        if (submit) submit.disabled = true;
+      } else {
+        sizeEl.textContent = human(f.size);
+        sizeEl.classList.remove('err');
+        if (submit) submit.disabled = false;
+      }
+    }
+    if (picked) picked.hidden = false;
+  }
+
+  input.addEventListener('change', refresh);
+
+  var clear = document.getElementById('uploadClear');
+  if (clear) {
+    clear.addEventListener('click', function () {
+      input.value = '';
+      refresh();
+      input.click();
+    });
+  }
+
+  /* 拖拽：dragover 必须 preventDefault，否则浏览器会直接把文件打开，
+     把当前页面替换掉 —— 这是拖拽上传最常见的翻车点。 */
+  ['dragenter', 'dragover'].forEach(function (t) {
+    zone.addEventListener(t, function (ev) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      zone.classList.add('is-drag');
+    });
+  });
+  ['dragleave', 'drop'].forEach(function (t) {
+    zone.addEventListener(t, function (ev) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      zone.classList.remove('is-drag');
+    });
+  });
+  zone.addEventListener('drop', function (ev) {
+    var dt = ev.dataTransfer;
+    if (!dt || !dt.files || !dt.files.length) return;
+    // 只取第一个：一个 input 一次传一个文件，多选会让用户以为都传上去了
+    try {
+      input.files = dt.files;
+    } catch (e) {
+      // 个别浏览器禁止给 input.files 赋值，退回提示用户点选
+      return;
+    }
+    refresh();
+  });
+
+  refresh();
+})();

@@ -28,6 +28,8 @@ require BASE_PATH . '/app/perm.php';
 require BASE_PATH . '/app/search.php';
 require BASE_PATH . '/app/storage.php';
 require BASE_PATH . '/app/files.php';
+// 文档预览（2.8.0）：从附件里解出正文给人看，依赖 ZipArchive + SimpleXML
+require BASE_PATH . '/app/preview.php';
 require BASE_PATH . '/app/ai/gateway.php';
 require BASE_PATH . '/app/ai/billing.php';
 require BASE_PATH . '/app/ai/service.php';

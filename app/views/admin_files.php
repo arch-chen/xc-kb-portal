@@ -15,6 +15,58 @@ $cfgLabels = storage_driver_fields('local'); // 只为拿类型，下面按驱�
   <?= panel_title('概览', '<p>支持的格式：<code>' . e($exts) . '</code>。'
       . '刻意不支持 <code>svg/html/php/js</code> 这类能执行脚本的格式。</p>'
       . '<p class="muted">下载一律走 <code>?r=f&amp;id=</code> 鉴权代理，不暴露对象存储地址，也不生成公开直链。</p>') ?>
+
+  <?php /* 容量：有上限画进度条，没上限只报已用（不编假分母） */ ?>
+  <div class="cap-block">
+    <div class="cap-head">
+      <div>
+        <div class="cap-used"><?= e(file_human_size((int)$cap['used'])) ?>
+          <?php if ((int)$cap['total'] > 0): ?>
+            <span class="cap-total">/ <?= e(file_human_size((int)$cap['total'])) ?></span>
+          <?php endif; ?>
+        </div>
+        <div class="cap-label">
+          已用空间<?= (int)$cap['files'] > 0 ? '（' . (int)$cap['files'] . ' 个文件）' : '' ?>
+          <?php if ($cap['source'] === 'quota'): ?>
+            · 配额 <?= e(rtrim(rtrim(number_format((float)setting_get('storage_quota_gb', '0'), 2, '.', ''), '0'), '.')) ?> GB
+          <?php elseif ($cap['source'] === 'disk'): ?>
+            · 本地磁盘 <?= e(file_human_size((int)$cap['disk_total'])) ?>（剩余 <?= e(file_human_size((int)$cap['disk_free'])) ?>）
+          <?php endif; ?>
+        </div>
+      </div>
+      <?php if ((float)$cap['percent'] >= 0): ?>
+        <div class="cap-pct <?= $cap['warn'] ? 'warn' : '' ?>"><?= e((string)$cap['percent']) ?>%</div>
+      <?php endif; ?>
+    </div>
+
+    <?php if ((float)$cap['percent'] >= 0): ?>
+      <div class="cap-bar" role="progressbar" aria-valuenow="<?= e((string)$cap['percent']) ?>" aria-valuemin="0" aria-valuemax="100">
+        <span class="cap-fill <?= $cap['warn'] ? 'warn' : '' ?>" style="width:<?= e((string)$cap['percent']) ?>%"></span>
+      </div>
+      <div class="cap-foot">
+        <span>剩 <?= e(file_human_size((int)$cap['free'])) ?> 可用</span>
+        <?php if ($cap['warn']): ?><span class="err">空间快满了，建议清理旧附件或扩容</span><?php endif; ?>
+      </div>
+    <?php elseif ($cap['source'] === 'none'): ?>
+      <div class="cap-foot">
+        <span class="muted">没查到容量上限。云存储（S3 / OSS / COS 等）的接口不返回账号总容量，
+          可以在这里手填一个配额来盯用量。</span>
+      </div>
+    <?php endif; ?>
+
+    <form method="post" class="cap-quota">
+      <?= csrf_field() ?>
+      <input type="hidden" name="action" value="quota">
+      <label for="quotaGb">容量上限</label>
+      <input type="number" step="0.1" min="0" id="quotaGb" name="storage_quota_gb"
+             value="<?= e(rtrim(rtrim(number_format((float)setting_get('storage_quota_gb', '0'), 2, '.', ''), '0'), '.')) ?>"
+             placeholder="0">
+      <span class="unit">GB</span>
+      <button class="btn sm" type="submit">保存</button>
+      <span class="cap-quota-hint">留 0 表示不设限，只统计已用</span>
+    </form>
+  </div>
+
   <div class="stat-grid">
     <div class="stat"><div class="stat-n"><?= (int)$stats['files'] ?></div><div class="stat-l">个文件</div></div>
     <div class="stat"><div class="stat-n"><?= e(file_human_size((int)$stats['bytes'])) ?></div><div class="stat-l">总大小</div></div>

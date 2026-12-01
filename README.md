@@ -510,6 +510,54 @@ curl --noproxy '*' -X POST -H "Authorization: Bearer kbsys_xxx" \
 - **安全**：扩展名白名单（刻意不含 svg/html/php/js），图片会真的解析一遍防改名伪装，
   同组同内容自动去重，单文件上限默认 20 MB（`settings` 的 `file_max_mb`）。
 
+### 6.1 分组内手动上传与页面内预览（2.8.0）
+
+除了 Agent 推送和后台传图，普通用户可以在**有写权限的分组**里直接传文件，点开就在页面里看，不用下载。
+
+- **怎么用**：进分组 → 切到「文件」标签 → 拖文件进虚线框（或点选）→ 上传。
+  支持多选、拖拽；超过上限会当场标红并禁用提交按钮，不用等提交后才报错。
+- **存哪儿**：走同一套 `file_store()`，`entry_id` 为 NULL 表示「分组级文件」，不挂到具体问答上。
+  同组同内容自动复用（会提示「同组已有相同文件，直接复用」）。
+- **能预览什么**：
+
+  | 类型 | 格式 | 怎么渲染 |
+  |---|---|---|
+  | 图片 | jpg jpeg png gif webp bmp ico | `<img>`，走 `?r=f` 登录态取流 |
+  | PDF | pdf | 浏览器原生阅读器（`<iframe>` 指向 `?r=f`），服务端不碰二进制 |
+  | Office | docx xlsx pptx | **纯 PHP 解 OOXML 转 HTML**（见下） |
+  | 音视频 | mp4 webm ogv mov / mp3 wav ogg m4a flac | HTML5 原生标签 |
+  | 文本 | txt md csv json xml yml log sql 等 | 按文本转义显示，自动识别 GBK |
+  | 其他 | zip rar 7z doc xls ppt odt 等 | 给一张兜底卡 + 下载按钮 |
+
+- **为什么不用 LibreOffice / unoconv**：这个产品要装到用户自己的服务器上。`exec` 在共享主机上
+  常被禁；更关键的是把用户上传的文件喂给外部转换器本身就是 RCE 面。所以 docx/xlsx/pptx
+  用 `ZipArchive` + `SimpleXML` 自己解：docx 读 `word/document.xml` + `word/styles.xml`
+  （标题层级、粗体斜体、表格），xlsx 读 `sharedStrings.xml` + 各 sheet（共享字符串、富文本 run、
+  日期序列化、数字格式），pptx 按 `presentation.xml` 的 `sldIdLst` 排序（**不能按文件名**，
+  PowerPoint 存盘顺序跟文件名无关）。
+- **安全边界**（都在 `app/preview.php` 里）：
+  - 解压前查条目数（≤5000）与声明总量（≤200MB）→ 防 zip bomb；
+  - 拒绝包内含 `../` 或绝对路径的条目；
+  - XML 一律 `LIBXML_NONET` 且**绝不开 `LIBXML_NOENT`** → 防 XXE；
+  - 文档里的文字全部 `e()` 转义后才拼进 HTML → 传个内容是 `<script>` 的 docx 也只是显示成文字。
+- **上传白名单 ≠ 预览白名单**：`file_allowed_ext()`（能传）刻意不含 svg/html/php/js 等
+  可执行或可被渲染成脚本的格式 —— `.php` 落进 storage 就是现成 webshell，不能指望部署时
+  记得配 nginx 兜。源码类（php/js/ts/css/py/go/sh…）单独列在 `file_preview_only_ext()`，
+  **只能预览不能上传**。
+
+### 6.2 存储容量与配额（2.8.0）
+
+后台「文件存储」页顶部有容量区：已用 / 总量、进度条、剩余量。
+
+- **总量从哪来**：优先用后台填的**配额**（`settings` 的 `storage_quota_gb`，单位 GB，留 0 = 不设限）；
+  没填配额就读本地驱动目录所在分区的真实容量（`disk_total_space()`）。用对象存储且没填配额时
+  显示「未设上限」，只统计已用。
+- **容量上限留 0 表示不设限**，此时代码不画进度条（百分比返回 -1）—— 分母不存在时画个 0% 的条会误导。
+- 已用 ≥90% 时进度条变红并给提示。
+- **为什么配额优先于磁盘**：管理员填配额就是「只给它 20G」的意思；读磁盘容量反而与之矛盾。
+- 保存走**读回校验**：写完后重新 `setting_get()` 比对，不一致就报「保存失败：值没有真正写入」。
+  （2.6.4 踩过：`site_load()` 会给空值填默认值，校验走它会把「没写进去」看成成功。）
+
 ---
 
 ## 在线支付（1.9.0 起）

@@ -531,6 +531,43 @@ function ctrl_group(): void
     $canManage = can_rename_group((int)$u['id'], (int)$g['id']);
 
     /**
+     * 文件上传（2.8.0）必须排在「改名 / 改说明」那个 if 之前。
+     *
+     * 踩过：那个块是 `if (is_post()) {...}` 通吃式判断，只要 POST 就进，
+     * 里面先查 $canManage，再把请求当改名处理。文件上传排在它后面时，
+     * 请求被它抢走 → 报「分组名称不能为空」，而真正的原因（上传根本没执行）
+     * 完全看不出来。判定必须按 action 精确分流，不能让一个通吃分支挡在前面。
+     */
+    $canWrite = can_write_group((int)$u['id'], (int)$g['id']);
+    if (is_post() && post('action') === 'file_upload') {
+        csrf_check();
+        if (!$canWrite) {
+            flash('你在本组没有写权限，不能上传文件', 'err');
+            redirect(u('g', ['slug' => $g['slug'], 'kind' => 'file']));
+        }
+        $f = $_FILES['file'] ?? null;
+        if (!is_array($f) || (int)($f['error'] ?? UPLOAD_ERR_NO_FILE) === UPLOAD_ERR_NO_FILE) {
+            flash('没有选择文件', 'err');
+            redirect(u('g', ['slug' => $g['slug'], 'kind' => 'file']));
+        }
+        try {
+            // entry_id 传 null：这是分组级文件，不挂在任何一条问答上
+            $r = file_store((int)$g['id'], null, $f, (int)$u['id']);
+            $msg = '已上传：' . (string)($r['attachment']['name'] ?? '文件')
+                . ($r['reused'] ? '（同组已有相同文件，直接复用）' : '');
+            if (!empty($r['warnings'])) {
+                flash($msg . '。但部分存储平台写入失败：' . implode('；', $r['warnings']), 'err');
+            } else {
+                flash($msg);
+            }
+            audit('file_upload', 'group=' . $g['id'] . ' att=' . (int)($r['attachment']['id'] ?? 0));
+        } catch (Throwable $e) {
+            flash('上传失败：' . $e->getMessage(), 'err');
+        }
+        redirect(u('g', ['slug' => $g['slug'], 'kind' => 'file']));
+    }
+
+    /**
      * 改名 / 改说明。
      *
      * 2.6.5 起改名主入口挪到左侧栏的「⋯」（?r=group_rename），这里只剩「说明」，
@@ -568,12 +605,12 @@ function ctrl_group(): void
         redirect(u('g', ['slug' => $g['slug']]));
     }
 
-    $kind = in_array(get_q('kind'), ['qa', 'doc'], true) ? get_q('kind') : '';
+    $kind = in_array(get_q('kind'), ['qa', 'doc', 'file'], true) ? get_q('kind') : '';
     $page = max(1, (int)get_q('p', '1'));
     $per = 30;
     $where = 'status = 1 AND group_id = ?';
     $p = [(int)$g['id']];
-    if ($kind !== '') {
+    if ($kind !== '' && $kind !== 'file') {
         $where .= ' AND kind = ?';
         $p[] = $kind;
     }
@@ -581,13 +618,73 @@ function ctrl_group(): void
     $pg = paginate($total, $per, $page);
     $rows = all('SELECT * FROM ' . tbl('entries') . ' WHERE ' . $where
         . ' ORDER BY updated_at DESC, id DESC LIMIT ' . $per . ' OFFSET ' . $pg['offset'], $p);
+
+    /* ---------- 分组文件（2.8.0）：上传 + 列表 ---------- */
+    $canWrite = can_write_group((int)$u['id'], (int)$g['id']);
+    $fileErr = '';
+    $fileOk = '';
+    if (is_post() && post('action') === 'file_upload') {
+        csrf_check();
+        if (!$canWrite) {
+            $fileErr = '你在本组没有写权限，不能上传文件';
+        } else {
+            $f = $_FILES['file'] ?? null;
+            if (!is_array($f) || (int)($f['error'] ?? UPLOAD_ERR_NO_FILE) === UPLOAD_ERR_NO_FILE) {
+                $fileErr = '没有选择文件';
+            } else {
+                try {
+                    // entry_id 传 null：这是分组级文件，不挂在任何一条问答上
+                    $r = file_store((int)$g['id'], null, $f, (int)$u['id']);
+                    $fileOk = '已上传：' . (string)($r['attachment']['name'] ?? '文件')
+                        . ($r['reused'] ? '（同组已有相同文件，直接复用）' : '');
+                    if (!empty($r['warnings'])) {
+                        $fileErr = '部分存储平台写入失败：' . implode('；', $r['warnings']);
+                    }
+                    audit('file_upload', 'group=' . $g['id'] . ' att=' . (int)($r['attachment']['id'] ?? 0));
+                } catch (Throwable $e) {
+                    $fileErr = $e->getMessage();
+                }
+            }
+        }
+        // POST 后重定向，避免刷新重复上传
+        if ($fileErr !== '') {
+            flash($fileErr, 'err');
+        } elseif ($fileOk !== '') {
+            flash($fileOk);
+        }
+        redirect(u('g', ['slug' => $g['slug'], 'kind' => 'file']));
+    }
+
+    /* 文件列表：只在看「文件」标签时查，省一次全表扫 */
+    $files = [];
+    $fileTotal = 0;
+    if ($kind === 'file') {
+        $fileTotal = (int)val(
+            'SELECT COUNT(*) FROM ' . tbl('attachments') . ' WHERE group_id = ? AND status = 1',
+            [(int)$g['id']],
+            0
+        );
+        $pgFile = paginate($fileTotal, $per, $page);
+        $files = all(
+            'SELECT a.*, u.display_name AS uploader, u.username AS uploader_name
+             FROM ' . tbl('attachments') . ' a
+             LEFT JOIN ' . tbl('users') . ' u ON u.id = a.created_by
+             WHERE a.group_id = ? AND a.status = 1
+             ORDER BY a.id DESC LIMIT ' . $per . ' OFFSET ' . $pgFile['offset'],
+            [(int)$g['id']]
+        );
+        $pg = $pgFile;
+    }
+
     view('group', [
         'title' => $g['name'], 'group' => $g, 'rows' => $rows, 'pg' => $pg, 'kind' => $kind,
-        'canWrite' => can_write_group((int)$u['id'], (int)$g['id']),
+        'canWrite' => $canWrite,
         'canManage' => $canManage,
         'ownerNick' => $ownerNick,
         'isAdmin' => is_admin($u),
         'baseName' => $owner > 0 ? group_base_of((string)$g['name'], $ownerNick) : (string)$g['name'],
+        'files' => $files, 'fileTotal' => $fileTotal,
+        'maxMb' => file_max_mb(), 'exts' => implode(', ', file_allowed_ext()),
     ]);
 }
 
@@ -635,6 +732,96 @@ function ctrl_doc(): void
         'title' => $e['title'],
         'e' => $e, 'group' => $g, 'items' => doc_entries($id),
         'canWrite' => can_write_group((int)$u['id'], (int)$e['group_id']),
+    ]);
+}
+
+/**
+ * 文件预览页（2.8.0）。
+ *
+ * 权限：跟下载一样走 can_read_attachment()，也就是「能否读这个分组」。
+ * 不允许任何人靠猜 id 预览别人的文件——这是和 ?r=f 同一份判定，不是另写一套。
+ *
+ * 各类格式怎么渲染，全交给 app/preview.php 的 preview_kind() 决定：
+ *   image / video / audio → 原生标签，交给浏览器
+ *   pdf                   → iframe 指回 ?r=f&id=xxx，让浏览器自己的 PDF 阅读器读
+ *   docx/xlsx/pptx        → 服务端解包渲染成 HTML
+ *   text                  → 代码块（大文件截断）
+ *   none                  → 明说「这个格式不支持预览」，给下载按钮
+ */
+function ctrl_view(): void
+{
+    $u = require_login();
+    $id = (int)get_q('id', '0');
+    $att = $id > 0 ? attachment_by_id($id) : null;
+    if (!$att) {
+        http_response_code(404);
+        view('notfound', ['title' => '文件不存在']);
+        return;
+    }
+    if (!can_read_attachment($u, $att)) {
+        http_response_code(403);
+        view('notfound', ['title' => '无权访问该文件']);
+        return;
+    }
+
+    $ext = strtolower((string)$att['ext']);
+    $kind = preview_kind($ext);
+    $group = group_by_id((int)$att['group_id']);
+    $canWrite = $group ? can_write_group((int)$u['id'], (int)$group['id']) : false;
+
+    // 同组内前后相邻的文件，方便连续看
+    $siblings = all(
+        'SELECT id, name, ext FROM ' . tbl('attachments') . '
+         WHERE group_id = ? AND status = 1 ORDER BY id DESC',
+        [(int)$att['group_id']]
+    );
+    $prev = null;
+    $next = null;
+    foreach ($siblings as $i => $s) {
+        if ((int)$s['id'] === (int)$att['id']) {
+            // 列表是倒序的：上一条是「更新」，下一条是「更旧」
+            $prev = $siblings[$i - 1] ?? null;
+            $next = $siblings[$i + 1] ?? null;
+            break;
+        }
+    }
+
+    $render = null;
+    $text = null;
+    $needFetch = in_array($kind, ['docx', 'xlsx', 'pptx', 'text'], true);
+
+    if ($needFetch) {
+        // 这几类要把文件抓到本地才能解析；抓不到就给明确提示，不静默空白
+        $got = attachment_fetch($att);
+        if (!$got) {
+            $render = ['ok' => false, 'error' => '文件暂时取不到（所有存储平台都失败）。可能是平台连接断了，请稍后重试或联系管理员。'];
+        } else {
+            try {
+                if ($kind === 'text') {
+                    $tr = preview_text($got['path']);
+                    if (!empty($tr['ok'])) {
+                        $text = $tr;
+                    } else {
+                        $render = ['ok' => false, 'error' => (string)($tr['error'] ?? '无法读取')];
+                    }
+                } else {
+                    $render = preview_render($got['path'], $ext);
+                }
+            } finally {
+                // 抓取时会落到临时文件，读完就删（file_send 也是这么做的）
+                @unlink($got['path']);
+            }
+        }
+    }
+
+    view('file', [
+        'title' => (string)($att['name'] ?: ('文件.' . $ext)),
+        'att' => $att, 'group' => $group, 'kind' => $kind, 'ext' => $ext,
+        'render' => $render, 'text' => $text,
+        'prev' => $prev, 'next' => $next,
+        'total' => count($siblings),
+        'canWrite' => $canWrite,
+        'adminView' => false,
     ]);
 }
 
@@ -1934,6 +2121,41 @@ function ctrl_admin_files(): void
         csrf_check();
         $action = post('action');
 
+        if ($action === 'quota') {
+            /**
+             * 容量上限（2.8.0）。存 GB，允许小数（1.5G 这种）。
+             * 上限是「给这个知识库的额度」，不是磁盘容量——管理员填 20 就是
+             * 「我只想让它用 20G」，哪怕机器上有 500G。
+             * 0 或不填 = 不设限（页面只报已用，不画进度条）。
+             */
+            $raw = trim(post('storage_quota_gb'));
+            if ($raw !== '' && !is_numeric($raw)) {
+                flash('容量上限要填数字（单位 GB），比如 20 或 1.5', 'err');
+                redirect(u('admin_files'));
+            }
+            $gb = $raw === '' ? 0.0 : (float)$raw;
+            if ($gb < 0) {
+                flash('容量上限不能是负数', 'err');
+                redirect(u('admin_files'));
+            }
+            // 上限超过 1PB 基本是手滑（多打几个 0），拦住免得进度条永远 0%
+            if ($gb > 1048576) {
+                flash('容量上限太大了（最多 1048576 GB），请检查是不是多输了几个 0', 'err');
+                redirect(u('admin_files'));
+            }
+            $gb = round($gb, 2);
+            setting_set('storage_quota_gb', $gb > 0 ? (string)$gb : '0');
+            // 读回校验：settings 是「空值会被默认值顶替」的高发区（2.6.4 踩过）
+            $back = (string)setting_get('storage_quota_gb', '0');
+            if ($back !== ($gb > 0 ? (string)$gb : '0')) {
+                flash('保存失败：值没有真正写入（读回是「' . $back . '」）', 'err');
+                redirect(u('admin_files'));
+            }
+            audit('storage_quota_set', 'gb=' . $gb . ' by=' . (int)current_user()['id']);
+            flash($gb > 0 ? '容量上限已设为 ' . $gb . ' GB' : '已取消容量上限（只统计已用）');
+            redirect(u('admin_files'));
+        }
+
         if ($action === 'provider_save') {
             $id = (int)post('provider_id', '0');
             $driver = post('driver');
@@ -2156,6 +2378,7 @@ function ctrl_admin_files(): void
         'files' => $files,
         'jobs' => $jobs,
         'stats' => storage_stats(),
+        'cap' => storage_capacity(),
         'maxMb' => file_max_mb(),
         'exts' => implode(', ', file_allowed_ext()),
         'allGroups' => $groups,
