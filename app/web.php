@@ -703,17 +703,16 @@ function ctrl_group(): void
      * 老数据（平铺分组）表现不变：没有子节点时 $scopeIds 只有它自己，
      * 生成的 SQL 与 2.8.2 完全一致。
      */
+    /*
+     * 列表只显示「当前节点直接归属」的内容。
+     *
+     * 三级树页面不是搜索汇总页：库页、组页、列页必须各自独立，否则库页
+     * 会把下级组/列的条目再次列出，用户会误以为移动是复制。下级内容通过
+     * 上面的子节点卡片进入；全站搜索仍负责跨库/跨组查找。
+     */
     $scopeIds = [$gNodeId];
-    $descIds = tree_descendant_ids($gNodeId);
-    if ($descIds) {
-        foreach ($descIds as $d) {
-            if (can_read_group((int)$u['id'], (int)$d)) {
-                $scopeIds[] = (int)$d;
-            }
-        }
-    }
-    $scopeIn = implode(',', array_fill(0, count($scopeIds), '?'));
-    $isMultiScope = count($scopeIds) > 1;
+    $scopeIn = '?';
+    $isMultiScope = false;
 
     $groupTotal = (int)val(
         'SELECT COUNT(*) FROM ' . tbl('entries') . ' WHERE status = 1 AND group_id IN (' . $scopeIn . ')',

@@ -2,9 +2,9 @@
     "schema": 1,
     "repo": "arch-chen/xc-kb-portal",
     "branch": "main",
-    "generated_at": "2026-12-08T08:23:18+00:00",
-    "current_src": "3.0.1",
-    "latest": "3.0.1",
+    "generated_at": "2026-12-08T13:11:17+00:00",
+    "current_src": "3.0.2",
+    "latest": "3.0.2",
     "releases": [
         {
             "version": "1.1.0",
@@ -419,6 +419,15 @@
             "zip": "update-3.0.1.zip",
             "sha256": "63889644d18a215289b398a8d5675f52572e64fd6b53c4f0ad1e17fcf7f94bdb",
             "size": 705274
+        },
+        {
+            "version": "3.0.2",
+            "min_version": "3.0.1",
+            "released": "2026-12-08",
+            "notes": "修复库、组、列页面内容混显：每个节点页面只显示直接归属内容，避免移动后误以为复制。",
+            "zip": "update-3.0.2.zip",
+            "sha256": "9d41cbede1045bf5d2d6098847db58e3fe6b495f36f0c0904b42e50cef3631d3",
+            "size": 705355
         }
     ]
 }
