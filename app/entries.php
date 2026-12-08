@@ -37,7 +37,7 @@ function save_entry(array $data, ?int $id = null): int
     $now = now_str();
     $fields = [
         'group_id'    => (int)($data['group_id'] ?? 0),
-        'kind'        => ($data['kind'] ?? 'qa') === 'doc' ? 'doc' : 'qa',
+        'kind'        => in_array(($data['kind'] ?? 'qa'), ['qa','doc','sheet','datatable'], true) ? $data['kind'] : 'qa',
         'title'       => mb_substr(trim((string)($data['title'] ?? '')), 0, 250, 'UTF-8'),
         'question'    => trim((string)($data['question'] ?? '')),
         'body'        => (string)($data['body'] ?? ''),
@@ -111,20 +111,141 @@ function paginate(int $total, int $perPage, int $page): array
  *
  * 为什么不直接把数组拍平成逗号串存 group_id：那样 key_caps() 每条判定
  * 都要 split，且「有没有 X 组权限」退化成字符串匹配，越权只差一个手指头。
+ *
+ * 3.0.0：$groupId 的元素还可以是 `['id'=>5,'read'=>1,'write'=>0]` 这种带节点
+ * 级开关的形状（分级授权勾选）。两种形状混着传也支持——老调用方传纯 int 时
+ * 按 $canRead/$canWrite 这两个全局开关同时写进节点列。
+ *
+ * **节点列必须显式写**：表定义里 node_write 默认 0，如果这里只写 key_id /
+ * group_id 而让它走默认值，新建的「可写 Key」一入库就没有写权限，而且
+ * key_bindings() 会**信任**这一列（非 NULL 就不退回全局开关）→ 表现为
+ * 「创建成功、返回 can_write=1、实际写不进去」。这个 bug 只能靠显式赋值防。
  */
-function issue_api_key(int $userId, string $name, $groupId, bool $canRead, bool $canWrite, ?string $expiresAt): array
+/**
+ * 签发一把 API Key。
+ *
+ * @param mixed $groupId 节点：id 数组，或 `[['id'=>5,'read'=>1,'write'=>0], ...]`
+ * @param array $entryIds 条目级白名单（3.0.0）：`[entryId, ...]` 或
+ *                        `[[ 'id'=>9,'read'=>1,'write'=>0 ], ...]`
+ */
+function issue_api_key(int $userId, string $name, $groupId, bool $canRead, bool $canWrite, ?string $expiresAt, array $entryIds = []): array
 {
-    $gids = [];
+    /** @var array<int, array{read:bool,write:bool}> $bind */
+    $bind = [];
+    $order = [];
     foreach ((array)$groupId as $g) {
-        $g = (int)$g;
-        if ($g > 0 && !in_array($g, $gids, true)) {
-            $gids[] = $g;
+        $nodeRead = $canRead;
+        $nodeWrite = $canWrite;
+        $isNodeArr = is_array($g);
+        if ($isNodeArr) {
+            $id = (int)($g['id'] ?? 0);
+            // 数组形状没给标记时退回全局开关，不要默认成「只读」
+            if (array_key_exists('read', $g)) { $nodeRead = (bool)$g['read']; }
+            if (array_key_exists('write', $g)) { $nodeWrite = (bool)$g['write']; }
+        } else {
+            $id = (int)$g;
+        }
+        if ($id <= 0) {
+            continue;
+        }
+        /*
+         * 「能写必然能读」只对**节点级显式标记**生效。
+         *
+         * 为什么纯 int 形状要放过：那是 2.x 的老调用方式，`$canRead=false,
+         * $canWrite=true` 表达的是「只写 Key」——Agent 能 push 但不能 pull，
+         * 这是站上真实存在的用法（t_keyhttp282 就锁着这条语义）。
+         * 在这里顺手把 read 提成 true，会把一把只写 Key 悄悄升成读写 Key，
+         * 等于升级当天多给了读权限。
+         *
+         * 数组形状是 3.0.0 的界面提交的形状，那里勾「写」不勾「读」是点错了
+         * （页面上已用 JS 联动禁用），补成读写比留一个自相矛盾的行要好。
+         */
+        if ($nodeWrite && $isNodeArr) {
+            $nodeRead = true;
+        }
+        if (!isset($bind[$id])) {
+            $order[] = $id;
+        }
+        // 同一节点重复出现时取并集（宽松），不取后者覆盖
+        $prev = $bind[$id] ?? ['read' => false, 'write' => false];
+        $bind[$id] = [
+            'read'  => $prev['read'] || $nodeRead,
+            'write' => $prev['write'] || $nodeWrite,
+        ];
+        if ($bind[$id]['write']) {
+            $bind[$id]['read'] = true;
         }
     }
+    /*
+     * 条目级白名单（3.0.0）。
+     *
+     * 归一化成 `[entryId => ['read'=>bool,'write'=>bool]]`，形状与节点那套保持一致。
+     *
+     * 允许「一个节点都不勾、只勾一条文档」：用户确实会想给某个 Agent 只开放
+     * 某一篇规范。这时 api_keys.group_id 这个 NOT NULL 列得有个值，
+     * 填该条目所在的分组即可——它是**显示与兜底**用的，不构成授权
+     * （权限判定读的是连接表，而连接表里没有那个节点）。
+     */
+    $eBind = [];
+    $eOrder = [];
+    foreach ($entryIds as $e) {
+        $nodeRead = $canRead;
+        $nodeWrite = $canWrite;
+        if (is_array($e)) {
+            $eid = (int)($e['id'] ?? 0);
+            if (array_key_exists('read', $e))  { $nodeRead  = (bool)$e['read']; }
+            if (array_key_exists('write', $e)) { $nodeWrite = (bool)$e['write']; }
+        } else {
+            $eid = (int)$e;
+        }
+        if ($eid <= 0) {
+            continue;
+        }
+        if ($nodeWrite) {
+            $nodeRead = true;
+        }
+        if (!$nodeRead) {
+            continue;   // 只勾了「写」但连读都没给：当成没勾，别留自相矛盾的行
+        }
+        if (!isset($eBind[$eid])) {
+            $eOrder[] = $eid;
+        }
+        $prev = $eBind[$eid] ?? ['read' => false, 'write' => false];
+        $eBind[$eid] = [
+            'read'  => true,
+            'write' => $prev['write'] || $nodeWrite,
+        ];
+    }
+
+    $gids = $order;
+    if (!$gids && !$eOrder) {
+        throw new RuntimeException('至少要绑定一个分组或一条内容');
+    }
     if (!$gids) {
-        throw new RuntimeException('至少要绑定一个分组');
+        // 只有条目白名单：主分组取第一条所在的分组，纯占位
+        $g0 = val('SELECT group_id FROM ' . tbl('entries') . ' WHERE id = ?', [$eOrder[0]], 0);
+        $gids = [(int)$g0 ?: 0];
+        if (!$gids[0]) {
+            throw new RuntimeException('勾选的内容已被删除，无法据此签发 Key');
+        }
+        $bind[$gids[0]] = ['read' => false, 'write' => false];
     }
     $primary = $gids[0];
+
+    // Key 的全局开关由节点开关汇总而来：只要有一个节点可写，这把 Key 整体就是可写的。
+    // 反过来不能这么推——全局开关是 2.x 的「总闸」，老调用点还在用它做粗判。
+    $anyWrite = false;
+    $anyRead = false;
+    foreach ($bind as $b) {
+        if ($b['write']) { $anyWrite = true; }
+        if ($b['read']) { $anyRead = true; }
+    }
+    foreach ($eBind as $b) {
+        if ($b['write']) { $anyWrite = true; }
+        if ($b['read']) { $anyRead = true; }
+    }
+    $keyRead = $anyRead || $canRead;
+    $keyWrite = $anyWrite || ($canWrite && $anyRead);
 
     $raw = 'kb_' . bin2hex(random_bytes(6)) . '_' . bin2hex(random_bytes(20));
     $prefix = substr($raw, 0, 15);
@@ -135,8 +256,8 @@ function issue_api_key(int $userId, string $name, $groupId, bool $canRead, bool 
         'key_hash'   => key_hash($raw),
         'key_plain'  => secret_encrypt($raw),
         'group_id'   => $primary,
-        'can_read'   => $canRead ? 1 : 0,
-        'can_write'  => $canWrite ? 1 : 0,
+        'can_read'   => $keyRead ? 1 : 0,
+        'can_write'  => $keyWrite ? 1 : 0,
         'expires_at' => $expiresAt,
         'revoked'    => 0,
         'created_at' => now_str(),
@@ -146,12 +267,28 @@ function issue_api_key(int $userId, string $name, $groupId, bool $canRead, bool 
     // 单分组时也写——让「连接表为空就退回 group_id」那条兜底只服务于
     // 迁移没跑成功的老站，而不是平时就靠它。
     foreach ($gids as $g) {
+        if (($bind[$g]['read'] ?? false) === false && ($bind[$g]['write'] ?? false) === false) {
+            continue;   // 纯占位主分组（只勾了条目时）不写连接表，免得凭空多一个节点授权
+        }
         insert_row('api_key_groups', [
             'key_id'     => $id,
             'group_id'   => $g,
+            'node_read'  => $bind[$g]['read'] ? 1 : 0,
+            'node_write' => $bind[$g]['write'] ? 1 : 0,
             'created_at' => now_str(),
         ]);
     }
 
-    return ['id' => $id, 'key' => $raw, 'prefix' => $prefix, 'groups' => $gids];
+    // 条目白名单：同样显式写 node_read / node_write，不吃表默认值
+    foreach ($eOrder as $eid) {
+        insert_row('api_key_entries', [
+            'key_id'     => $id,
+            'entry_id'   => $eid,
+            'node_read'  => $eBind[$eid]['read'] ? 1 : 0,
+            'node_write' => $eBind[$eid]['write'] ? 1 : 0,
+            'created_at' => now_str(),
+        ]);
+    }
+
+    return ['id' => $id, 'key' => $raw, 'prefix' => $prefix, 'groups' => $gids, 'entries' => $eOrder];
 }

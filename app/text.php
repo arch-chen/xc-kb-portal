@@ -127,6 +127,8 @@ function md(string $text): string
     $lines = explode("\n", $text);
     $inCode = false;
     $inList = false;
+    $inTable = false;
+    $tableRows = [];
     $para = [];
 
     $flushPara = function () use (&$para, &$out) {
@@ -143,8 +145,28 @@ function md(string $text): string
             $inList = false;
         }
     };
+    $flushTable = function () use (&$inTable, &$tableRows, &$out) {
+        if (!$inTable || !$tableRows) return;
+        $out[] = '<div class="md-table-wrap"><table class="md-table">';
+        foreach ($tableRows as $ri => $cells) {
+            $tag = $ri === 0 ? 'th' : 'td';
+            $out[] = '<tr>';
+            foreach ($cells as $cell) $out[] = '<' . $tag . '>' . inline_md(trim($cell)) . '</' . $tag . '>';
+            $out[] = '</tr>';
+        }
+        $out[] = '</table></div>';
+        $tableRows = []; $inTable = false;
+    };
 
     foreach ($lines as $line) {
+        $trimLine = trim($line);
+        if (str_contains($trimLine, '|') && preg_match('/^\|?.*\|.*\|?$/u', $trimLine)) {
+            $parts = array_map('trim', explode('|', trim($trimLine, '|')));
+            $isSep = $parts && count(array_filter($parts, static fn($p) => preg_match('/^:?-{3,}:?$/', $p))) === count($parts);
+            if ($isSep) continue;
+            $flushPara(); $closeList(); $inTable = true; $tableRows[] = $parts; continue;
+        }
+        if ($inTable) $flushTable();
         if (preg_match('/^```/', $line)) {
             $flushPara();
             $closeList();
@@ -189,6 +211,7 @@ function md(string $text): string
     if ($inCode) {
         $out[] = '</code></pre>';
     }
+    $flushTable();
     $flushPara();
     $closeList();
 

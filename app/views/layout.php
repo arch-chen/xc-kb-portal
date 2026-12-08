@@ -60,39 +60,120 @@ if ($curSlug !== '') {
     </form>
 
     <div class="side-section">
-      <div class="side-title">我的分组</div>
-      <nav class="side-nav">
-        <?php
-        // 侧栏只列「我的分组」。my_groups() 已经是前台口径（自己建的 + 被授权的），
-        // 所以不再按 is_admin 过滤——管理员的前台身份和普通用户一样（2.3.0）。
-        $sideMine = $navGroups;
-        ?>
-        <?php if (!$sideMine): ?>
-          <div class="side-empty"><?= $isAdmin ? '你还没有自己的分组；可到「管理后台 → 分组」里建，或让别人授权给你' : '还没有被授权的分组' ?></div>
-        <?php endif; ?>
-        <?php foreach ($sideMine as $g): ?>
-          <?php
-          // 「⋯」只在有权限改名时出现：私有分组给归属人，共享分组给管理员。
-          // 判定与后端 ctrl_group_rename 同一份（can_rename_group），不会出现
-          // 「按钮点得到但服务端拒绝」。
-          $canRename = $u ? can_rename_group((int)$u['id'], (int)$g['id']) : false;
+      <?php
+      /*
+       * 3.0.0：侧栏从「平铺分组」变成「库 / 组 / 列」树。
+       *
+       * 渲染策略：
+       *   - my_groups() 已按 path 深度优先排好，且带 __access 标记（自己/后代被授权）；
+       *   - 只渲染 __access=true 的节点，以及**它们在可见子树里确实有后代的祖先**；
+       *     一条都不通的路径不显示，否则侧栏会被一堆空库塞满；
+       *   - 当前节点（$curGroupId）的祖先自动展开，否则打开一个深层页面时
+       *     侧栏上它自己是收起的，看不出自己在哪。
+       *
+       * 折叠状态不落库，用浏览器 localStorage 记（见 app.js 的 side-tree 段），
+       * 换设备不跟着走——这是导航偏好，不是数据。
+       */
+      $sideMine = $navGroups;
+
+      $byParent = [];
+      foreach ($sideMine as $row) {
+          $byParent[(int)($row['parent_id'] ?? 0)][] = $row;
+      }
+      // 当前节点的祖先链（用来强制展开）
+      $curChain = [];
+      if ($curGroupId > 0) {
+          foreach ($sideMine as $row) {
+              if ((int)$row['id'] === $curGroupId) {
+                  foreach (array_filter(explode('/', (string)($row['path'] ?? '')), static fn($s) => $s !== '') as $pid) {
+                      $curChain[(int)$pid] = true;
+                  }
+                  break;
+              }
+          }
+      }
+
+      // 判断某节点下是否还有可见后代（决定要不要画折叠箭头）
+      // 注意 use (&$hasVisibleChild)：闭包不继承外部变量，漏了自己就调不起来
+      $hasVisibleChild = static function (int $id) use (&$byParent, &$hasVisibleChild): bool {
+          $kids = $byParent[$id] ?? [];
+          foreach ($kids as $k) {
+              if (!empty($k['__access'])) {
+                  return true;
+              }
+              if ($hasVisibleChild((int)$k['id'])) {
+                  return true;
+              }
+          }
+          return false;
+      };
+
+      $renderNode = static function (array $g, int $depth) use (&$renderNode, &$byParent, &$hasVisibleChild, $curSlug, $curGroupId, $curChain, $u): void {
+          $gid = (int)$g['id'];
+          $slug = (string)$g['slug'];
+          $access = !empty($g['__access']);
+          $isCur = $curGroupId === $gid;
+          $canRename = $u ? can_rename_group((int)$u['id'], $gid) : false;
           $gPrefix = (int)$g['owner_id'] > 0 ? (group_owner_nick($g) . GROUP_SEP) : '';
+          $expandable = $hasVisibleChild($gid);
+          $forceOpen = isset($curChain[$gid]);
+          $lvl = tree_level_name((int)($g['depth'] ?? 0));
           ?>
-          <div class="side-group-row" data-id="<?= (int)$g['id'] ?>"
-               data-slug="<?= e((string)$g['slug']) ?>"
-               data-name="<?= e((string)$g['name']) ?>"
-               data-prefix="<?= e($gPrefix) ?>">
-            <a class="side-item <?= (string)$g['slug'] === $curSlug ? 'active' : '' ?>"
-               href="<?= e(u('g', ['slug' => $g['slug']])) ?>">
-              <span class="dot"></span>
-              <span class="side-item-text"><?= e($g['name']) ?></span>
-            </a>
-            <?php if ($canRename): ?>
-              <button type="button" class="side-group-more" aria-label="分组操作"
-                      title="重命名" data-id="<?= (int)$g['id'] ?>">⋯</button>
+          <?php
+          // class 拼串要 trim：模板里条件类很容易拼出 "side-item active " 这种尾空格，
+          // 历史上的高亮断言是按 `class="side-item active"` 精确匹配的，多一个空格就红。
+          $itemCls = trim('side-item ' . ($isCur ? 'active' : '') . ' ' . ($access ? '' : 'ghost'));
+          ?>
+          <div class="side-tree-node depth-<?= $depth ?>" data-id="<?= $gid ?>">
+            <div class="side-group-row" data-id="<?= $gid ?>"
+                 data-slug="<?= e($slug) ?>"
+                 data-name="<?= e((string)$g['name']) ?>"
+                 data-prefix="<?= e($gPrefix) ?>"
+                 style="padding-left: <?= 4 + $depth * 14 ?>px">
+              <?php if ($expandable): ?>
+                <button type="button" class="side-tree-toggle<?= $forceOpen ? ' open' : '' ?>"
+                        data-tree-toggle="<?= $gid ?>" aria-label="展开/收起">▸</button>
+              <?php else: ?>
+                <span class="side-tree-toggle placeholder"></span>
+              <?php endif; ?>
+              <a class="<?= e($itemCls) ?>"
+                 href="<?= e(u('g', ['slug' => $slug])) ?>"
+                 title="<?= e($lvl . '：' . $g['name']) ?>">
+                <span class="dot lv<?= (int)($g['depth'] ?? 0) ?>"></span>
+                <span class="side-item-text"><?= e($g['name']) ?></span>
+                <?php if (!$access): ?><span class="side-lock" title="仅作路径显示，你在这个节点上没有权限">🔒</span><?php endif; ?>
+              </a>
+              <?php if ($canRename): ?>
+                <button type="button" class="side-group-more" aria-label="节点操作"
+                        title="重命名" data-id="<?= $gid ?>">⋯</button>
+              <?php endif; ?>
+            </div>
+            <?php
+            $visibleKids = array_values(array_filter($byParent[$gid] ?? [], static function ($k) use ($hasVisibleChild) {
+                return !empty($k['__access']) || $hasVisibleChild((int)$k['id']);
+            }));
+            if ($visibleKids):
+            ?>
+              <div class="side-tree-kids<?= $forceOpen ? ' open' : '' ?>" data-tree-kids="<?= $gid ?>">
+                <?php foreach ($visibleKids as $k) { $renderNode($k, $depth + 1); } ?>
+              </div>
             <?php endif; ?>
           </div>
-        <?php endforeach; ?>
+          <?php
+      };
+      ?>
+
+      <div class="side-title">我的知识库</div>
+      <nav class="side-nav side-tree">
+        <?php
+        $roots = array_values(array_filter($byParent[0] ?? [], static function ($r) use ($hasVisibleChild) {
+            return !empty($r['__access']) || $hasVisibleChild((int)$r['id']);
+        }));
+        ?>
+        <?php if (!$roots): ?>
+          <div class="side-empty"><?= $isAdmin ? '你还没有自己的知识库；可到「管理后台 → 分组」里建，或让别人授权给你' : '还没有被授权的知识库' ?></div>
+        <?php endif; ?>
+        <?php foreach ($roots as $g) { $renderNode($g, 0); } ?>
       </nav>
     </div>
 
@@ -100,7 +181,7 @@ if ($curSlug !== '') {
 
     <div class="side-foot">
       <?= nav_subscribe_item($u) ?>
-      <a class="side-item <?= $route === 'group_new' ? 'active' : '' ?>" href="<?= e(u('group_new')) ?>"><span class="ico">＋</span>新建分组</a>
+      <a class="side-item <?= $route === 'group_new' ? 'active' : '' ?>" href="<?= e(u('group_new')) ?>"><span class="ico">＋</span>新建知识库</a>
       <?php if (ai_on()): ?>
         <a class="side-item <?= $route === 'agent' ? 'active' : '' ?>" href="<?= e(u('agent')) ?>"><span class="ico">⌘</span>AI 工作台</a>
       <?php endif; ?>

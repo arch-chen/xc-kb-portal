@@ -15,6 +15,7 @@ define('APP_VERSION', $verData['version'] ?? '0.0.0');
 require BASE_PATH . '/app/db.php';
 require BASE_PATH . '/app/text.php';
 require BASE_PATH . '/app/entries.php';
+require BASE_PATH . '/app/sheets.php';
 require BASE_PATH . '/app/secret.php';
 require BASE_PATH . '/app/smtp.php';
 require BASE_PATH . '/app/resend.php';
@@ -25,7 +26,9 @@ require BASE_PATH . '/app/auth.php';
 require BASE_PATH . '/app/identity.php';
 require BASE_PATH . '/app/register.php';
 require BASE_PATH . '/app/perm.php';
-// API Key 的分组能力判定（2.8.2 多选分组）：网页后台与 Agent 接口共用
+// 库 / 组 / 列 三级树 + 宪章（3.0.0）：必须在 perm.php 之后（tree_path_repair 会 perm_flush）
+require BASE_PATH . '/app/tree.php';
+// API Key 的分组能力判定（2.8.2 多选分组 + 3.0.0 节点级授权）：网页后台与 Agent 接口共用
 require BASE_PATH . '/app/apikey.php';
 // 分组复制 / 迁移（2.8.2）：成套搬运 entries/索引/版本/关联/附件/视频
 require BASE_PATH . '/app/gtransfer.php';

@@ -186,6 +186,64 @@ hr.sep { border: none; border-top: 1px solid var(--border); margin: 22px 0; }
 .side-group-err {
   font-size: 12px; color: #e05252; padding: 3px 10px 5px;
 }
+
+/* ============ 侧栏树：库 / 组 / 列（3.0.0） ============
+ * 缩进用行内 padding-left 写（PHP 侧按 depth 算），不用嵌套 margin——
+ * 嵌套 margin 会随层数累加，第三级只剩 60px 可用宽度，长名字全被截成「…」。
+ *
+ * 层级色点：库=实心，组=半环，列=小点。不靠颜色区分层级（色盲不友好），
+ * 靠形状 + 缩进 + 字号三重信号，颜色只是辅助。
+ */
+.side-tree-node { display: block; }
+.side-group-row { border-radius: 8px; }
+.side-tree-toggle {
+  flex: 0 0 18px; width: 18px; height: 18px; padding: 0;
+  display: flex; align-items: center; justify-content: center;
+  border: 0; border-radius: 4px; background: transparent; color: var(--text-2);
+  font-size: 11px; line-height: 1; cursor: pointer; opacity: .75;
+  transition: transform .14s ease, color .12s, opacity .12s, background .12s;
+}
+.side-tree-toggle.placeholder { cursor: default; opacity: 0; }
+.side-tree-toggle.open { transform: rotate(90deg); opacity: .95; }
+.side-group-row:hover .side-tree-toggle { color: var(--text); opacity: 1; background: var(--bg-soft); }
+.side-tree-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; border-radius: 4px; opacity: 1; }
+.side-tree-kids { display: none; }
+.side-tree-kids.open { display: block; }
+/* 无 JS 时不能把整棵树全折叠起来：JS 就绪后由 app.js 给 <html> 打 .js-tree 才生效 */
+html:not(.js-tree) .side-tree-kids { display: block !important; }
+
+.side-tree .side-item { padding: 6px 6px; font-size: 13.5px; gap: 7px; }
+.side-tree-node.depth-0 > .side-group-row .side-item { font-weight: 600; font-size: 14px; }
+.side-tree-node.depth-1 > .side-group-row .side-item { font-weight: 400; }
+.side-tree-node.depth-2 > .side-group-row .side-item { font-size: 13px; color: var(--text-2); }
+
+/* 层级色点用形状区分，不靠颜色（色盲友好），也别做成方块——
+ * 方块 4px 圆角在深色底上会被读成「复选框」，让人以为能勾选。 */
+.side-item .dot.lv0 { width: 8px; height: 8px; flex-basis: 8px; opacity: .9; border-radius: 50%; }
+/* 组的点做成空心环，和库的实心圆一眼分开 */
+.side-item .dot.lv1 {
+  width: 8px; height: 8px; flex-basis: 8px; background: transparent; opacity: .9;
+  border: 1.6px solid currentColor; box-sizing: border-box;
+}
+/* 列的点最小最淡，是叶子 */
+.side-item .dot.lv2 { width: 5px; height: 5px; flex-basis: 5px; opacity: .5; border-radius: 50%; }
+
+/* 子层加一条竖向引导线：缩进只有 14px，光靠缩进看不出层级，
+ * 尤其第一级名字长的时候会把缩进吃掉（文本 ellipsis 后从左边顶到边）。
+ * 用 background-image 画线而不是伪元素，避免多一个定位上下文。 */
+.side-tree-kids {
+  margin-left: 8px; padding-left: 3px;
+  border-left: 1px solid var(--border);
+}
+
+/* ghost：这条路径只是容器，自己没权限（后代才有）。压低存在感但必须点得进去 */
+.side-item.ghost { color: var(--muted); opacity: .72; }
+.side-item.ghost:hover { opacity: .95; }
+.side-lock { flex: 0 0 auto; font-size: 10px; opacity: .6; line-height: 1; }
+
+/* 折叠后为空的占位（有箭头但子节点因权限被过滤光）——不画，交给 JS 判断 */
+.side-tree-kids:empty { display: none !important; }
+
 .side-foot { margin-top: auto; border-top: 1px solid var(--border); padding-top: 10px; display: flex; flex-direction: column; gap: 2px; }
 .logout-form { margin: 0; }
 
@@ -383,8 +441,184 @@ mark { background: var(--mark); color: var(--mark-ink); border-radius: 3px; padd
 .page-desc { margin: 6px 0 0; color: var(--muted); font-size: 13.5px; max-width: 62ch; }
 .page-actions { margin-left: auto; display: flex; gap: 8px; flex-wrap: wrap; }
 
-.crumbs { display: flex; gap: 8px; align-items: center; font-size: 12.5px; color: var(--muted); padding: 18px 0 0; }
+.crumbs { display: flex; gap: 8px; align-items: center; font-size: 12.5px; color: var(--muted); padding: 18px 0 0; flex-wrap: wrap; }
 .crumb-cur { color: var(--text-2); }
+.crumb-sep { opacity: .5; }
+.crumb-lv {
+  font-size: 11px; padding: 1px 6px; border-radius: 99px;
+  background: var(--bg-soft); color: var(--muted); line-height: 16px;
+}
+
+/* ============ 子节点卡片（3.0.0 三级树） ============
+ * 「这个节点下面还有哪些组 / 列」。和下面的条目列表视觉上必须分开：
+ * 一个是「往下钻」，一个是「找内容」。混排会让人以为组是条目的一种。
+ */
+.kid-grid {
+  display: grid; gap: 10px; margin: 4px 0 22px;
+  grid-template-columns: repeat(auto-fill, minmax(212px, 1fr));
+}
+.kid-card {
+  display: flex; flex-direction: column; gap: 5px; min-width: 0;
+  padding: 12px 14px; border: 1px solid var(--border); border-radius: 11px;
+  background: var(--panel); color: var(--text); text-decoration: none;
+  transition: border-color .14s, transform .14s, box-shadow .14s;
+}
+.kid-card:hover {
+  border-color: var(--accent); text-decoration: none;
+  transform: translateY(-1px); box-shadow: 0 4px 14px rgb(0 0 0 / .06);
+}
+.kid-card-top { display: flex; align-items: center; gap: 7px; min-width: 0; }
+.kid-card-name {
+  font-weight: 600; font-size: 14px; min-width: 0;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.kid-lv {
+  flex: 0 0 auto; font-size: 10.5px; padding: 1px 6px; border-radius: 5px;
+  background: var(--bg-soft); color: var(--muted); line-height: 16px;
+}
+.kid-lv.lv0 { background: var(--accent-soft); color: var(--accent); }
+.kid-card-desc { font-size: 12.5px; color: var(--muted); line-height: 1.5; }
+.kid-card-meta { font-size: 12px; color: var(--muted); display: flex; gap: 6px; align-items: center; }
+.kid-charter { font-size: 11px; }
+
+/* ============ 宪章（3.0.0） ============
+ * 默认不抢戏：它是一段规范，不是「今天要处理的东西」。
+ * 空宪章时反而要显眼（虚线框 + 引导文案），因为那是需要用户补的一步。
+ */
+.charter { margin: 16px 0 6px; }
+.charter-empty { border-style: dashed; }
+.charter-head { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+.charter-head .panel-title { margin: 0; }
+.charter-meta { margin-left: auto; }
+.charter-body { margin-top: 8px; max-height: 340px; overflow: auto; }
+.charter-edit { margin-top: 10px; }
+.charter-edit > summary,
+.charter-inherit > summary {
+  cursor: pointer; font-size: 13px; color: var(--accent);
+  padding: 4px 0; list-style: none;
+}
+.charter-edit > summary::-webkit-details-marker,
+.charter-inherit > summary::-webkit-details-marker { display: none; }
+.charter-edit > summary::before,
+.charter-inherit > summary::before { content: '▸ '; font-size: 10px; }
+.charter-edit[open] > summary::before,
+.charter-inherit[open] > summary::before { content: '▾ '; }
+.charter-textarea {
+  width: 100%; box-sizing: border-box; margin-top: 8px;
+  padding: 12px 14px; border: 1px solid var(--border); border-radius: 10px;
+  background: var(--bg-soft); color: var(--text);
+  font: inherit; font-size: 14px; line-height: 1.7; resize: vertical;
+  outline: none;
+}
+.charter-textarea:focus { border-color: var(--accent); background: var(--panel); }
+.charter-inherit { margin-top: 12px; border-top: 1px solid var(--border); padding-top: 8px; }
+.charter-inherit-item { margin: 10px 0 14px; padding-left: 12px; border-left: 2px solid var(--border); }
+.charter-inherit-head { display: flex; gap: 8px; align-items: baseline; margin-bottom: 4px; }
+
+/* ============ 新建节点页的三级结构说明（3.0.0） ============ */
+.tree-help-grid { display: grid; gap: 14px; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); }
+.tree-help-item { display: flex; gap: 11px; align-items: flex-start; }
+.tree-help-item strong { display: block; font-size: 13.5px; margin-bottom: 3px; }
+.tree-help-item p { margin: 0; font-size: 12.5px; color: var(--muted); line-height: 1.6; }
+.tree-help-lv {
+  flex: 0 0 auto; width: 26px; height: 26px; border-radius: 8px;
+  display: flex; align-items: center; justify-content: center;
+  font-size: 12px; font-weight: 600;
+  background: var(--bg-soft); color: var(--muted);
+}
+.tree-help-lv.lv0 { background: var(--accent-soft); color: var(--accent); }
+.tree-help-lv.lv1 { background: var(--bg-soft); color: var(--text-2); }
+.tree-help-lv.lv2 { background: var(--bg-soft); color: var(--muted); }
+
+/* ============ 树形分级勾选（3.0.0 API Key / 后台授权） ============
+ * 结构：一行一个节点，左边「读」复选框 + 名称，右边独立「写」开关。
+ * 缩进用行内 --pick-indent（PHP 按 depth 算），不用嵌套 margin：
+ * 嵌套 margin 会累加，第三级只剩几十像素可用宽度。
+ */
+.tree-pick {
+  border: 1px solid var(--border); border-radius: 10px;
+  background: var(--panel); max-height: 340px; overflow: auto;
+  padding: 6px 8px;
+}
+.pick-row {
+  display: flex; align-items: center; gap: 8px; min-width: 0;
+  padding: 5px 6px 5px var(--pick-indent, 4px);
+  border-radius: 7px;
+}
+.pick-row:hover { background: var(--bg-soft); }
+.pick-child { border-left: 1px solid var(--border); margin-left: 9px; }
+.pick-main {
+  display: flex; flex-direction: row; align-items: center; gap: 7px; min-width: 0;
+  flex: 1 1 auto; cursor: pointer; margin: 0; font-size: 13.5px; color: var(--text);
+}
+/*
+ * 必须显式写 flex-direction: row 和 font-size/color。
+ * `.form label` 是 `display:flex; flex-direction: column`（表单里所有 label
+ * 都是「标题在上、输入框在下」），这两个 label 落在 .form 里就继承了竖排，
+ * 表现为复选框立在名字上方、名字被压到第二行。选择器特异性 .pick-main
+ * (0,1,0) 与 .form label (0,1,1) 相比更低 —— 所以这里必须提高特异性，
+ * 靠顺序覆盖不可靠（样式表加载顺序一变又坏）。
+ */
+.form .pick-main {
+  flex-direction: row; font-size: 13.5px; color: var(--text); gap: 7px;
+}
+.form .pick-w {
+  flex-direction: row; font-size: 11.5px; color: var(--muted); gap: 3px;
+}
+.pick-main input[type=checkbox] { flex: 0 0 auto; margin: 0; cursor: pointer; }
+.pick-name {
+  font-size: 13.5px; min-width: 0;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.pick-lv {
+  flex: 0 0 auto; font-size: 10.5px; padding: 0 5px; border-radius: 4px;
+  background: var(--bg-soft); color: var(--muted); line-height: 15px;
+}
+.pick-kids-note { flex: 0 0 auto; font-size: 10.5px; color: var(--muted); opacity: .8; }
+.pick-w {
+  display: flex; flex-direction: row; align-items: center; gap: 3px; flex: 0 0 auto;
+  font-size: 11.5px; color: var(--muted); cursor: pointer; margin: 0;
+  padding: 1px 5px; border-radius: 5px;
+}
+.pick-w:hover { background: var(--bg-soft); color: var(--text-2); }
+.pick-w input[type=checkbox] { margin: 0; cursor: pointer; }
+.pick-w:has(input:disabled) { opacity: .38; cursor: not-allowed; }
+.pick-inh { flex: 0 0 auto; font-size: 10.5px; color: var(--muted); opacity: .75; }
+.pick-disabled .pick-name { color: var(--muted); }
+.pick-disabled .dot { opacity: .3 !important; }
+.pick-actions { display: flex; align-items: center; gap: 8px; margin-top: 8px; flex-wrap: wrap; }
+.pick-actions .tiny.err, #pickSummary.err { color: var(--err); }
+/* 树里的层级点复用侧栏的形状编码，保证两处「什么形状代表哪一级」一致 */
+.pick-row .dot { width: 7px; height: 7px; flex: 0 0 7px; border-radius: 50%; background: currentColor; opacity: .45; }
+.pick-row .dot.lv0 { width: 8px; height: 8px; flex-basis: 8px; opacity: .8; }
+.pick-row .dot.lv1 {
+  width: 8px; height: 8px; flex-basis: 8px; background: transparent; opacity: .8;
+  border: 1.6px solid currentColor; box-sizing: border-box;
+}
+.pick-row .dot.lv2 { width: 5px; height: 5px; flex-basis: 5px; opacity: .45; }
+
+/* 条目行（3.0.0）：条目是叶子，用「文档 / 问答」小标签代替层级点，
+   与节点行在视觉上区分开——否则一长串「含下级」和「文档」混在一起看不出结构。 */
+.pick-entry { padding-top: 2px; padding-bottom: 2px; }
+.pick-entry .pick-name { font-size: 12.5px; color: var(--text-2); }
+.pick-kind {
+  flex: 0 0 auto; font-size: 10px; line-height: 15px; padding: 0 5px; border-radius: 4px;
+  background: var(--bg-soft); color: var(--muted); border: 1px solid var(--border);
+}
+.pick-entry:hover .pick-kind { border-color: var(--border-2, var(--border)); color: var(--text-2); }
+.pick-more { margin-top: 6px; line-height: 1.6; }
+/* Key 列表里的「单独授权的条目」一行：用弱化的加号前缀，跟节点名区分开 */
+.pin-line { margin-top: 3px; font-size: 12px; color: var(--text-2); line-height: 1.7; }
+.pin-kind {
+  display: inline-block; font-size: 9.5px; line-height: 14px; padding: 0 4px;
+  margin-right: 3px; border-radius: 3px; background: var(--bg-soft);
+  color: var(--muted); border: 1px solid var(--border); vertical-align: 1px;
+}
+
+.md-table-wrap { overflow-x:auto; margin:12px 0; }
+.md-table { width:100%; border-collapse:collapse; font-size:13px; }
+.md-table th, .md-table td { border:1px solid var(--border); padding:7px 9px; text-align:left; vertical-align:top; }
+.md-table th { background:var(--bg-soft); font-weight:650; }
 
 /* ============ 条目 / 文档 ============ */
 .entry { padding: 8px 0 16px; }
@@ -474,6 +708,12 @@ mark { background: var(--mark); color: var(--mark-ink); border-radius: 3px; padd
 .entry-form input:focus, .entry-form textarea:focus, .entry-form select:focus { border-color: var(--accent); }
 .form textarea, .entry-form textarea { resize: vertical; line-height: 1.65; }
 .entry-form { display: flex; flex-direction: column; gap: 18px; margin-top: 8px; max-width: 1180px; }
+.editor-toolbar { display:flex; align-items:center; gap:4px; flex-wrap:wrap; padding:6px 8px; border:1px solid var(--border); border-bottom:0; border-radius:8px 8px 0 0; background:var(--bg-soft); }
+.editor-toolbar button { width:30px; height:28px; border:0; border-radius:5px; background:transparent; color:var(--text-2); cursor:pointer; font-size:14px; }
+.editor-toolbar button:hover { background:var(--panel); color:var(--accent); }
+.editor-toolbar-tip { margin-left:8px; color:var(--muted); font-size:11px; }
+.editor-toolbar + textarea { border-radius:0 0 8px 8px; margin-top:0; }
+
 .entry-form label { display: flex; flex-direction: column; gap: 6px; font-size: 13px; color: var(--text-2); }
 .entry-form .panel > label + label { margin-top: 14px; }
 textarea.mono-input { font-family: var(--mono) !important; font-size: 13.5px !important; }

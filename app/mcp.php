@@ -69,7 +69,7 @@ function mcp_current_id()
 /** 把一条 entry 渲染成模型好读的 Markdown 片段 */
 function mcp_render_entry(array $r, int $bodyLimit = 1200): string
 {
-    $kind = $r['kind'] === 'doc' ? '文档' : '问答';
+    $kind = ['doc'=>'文档','sheet'=>'表格','datatable'=>'数据表'][$r['kind']] ?? '问答';
     $title = trim((string)$r['title']) !== '' ? $r['title'] : mb_substr((string)$r['question'], 0, 60, 'UTF-8');
     $out = '### [id:' . (int)$r['id'] . '] ' . $title . "\n";
     $meta = [$kind, 'v' . (int)$r['version']];
@@ -107,7 +107,7 @@ function mcp_tools(): array
                 'properties' => [
                     'query'    => ['type' => 'string', 'description' => '检索词或一句自然语言问题'],
                     'limit'    => ['type' => 'integer', 'description' => '返回条数，1~20，默认 8', 'minimum' => 1, 'maximum' => 20, 'default' => 8],
-                    'kind'     => ['type' => 'string', 'enum' => ['qa', 'doc'], 'description' => '只查问答(qa)或只查文档(doc)，不填则都查'],
+                    'kind'     => ['type' => 'string', 'enum' => ['qa', 'doc', 'sheet', 'datatable'], 'description' => '只查问答(qa)或只查文档(doc)，不填则都查'],
                     'group_id' => ['type' => 'integer', 'description' => '可选，只在这个分组里搜；不填则搜全部可读分组'],
                 ],
                 'required' => ['query'],
@@ -232,6 +232,27 @@ function mcp_call_tool(string $name, array $args, array $caps, array $user): voi
             }
         }
         $text .= '服务版本：' . APP_VERSION;
+        /*
+         * 单条授权（3.0.0）。
+         *
+         * 必须在这里说出来，否则 Agent 只知道 groups 范围，永远发现不了
+         * 「单独勾给它的那几篇」——kb_search 不带 group_id 时虽然会搜到，
+         * 但 Agent 不会知道那些结果是怎么来的，也就不会主动去用。
+         */
+        $pinned = $caps['read_entry_ids'] ?? [];
+        if ($pinned) {
+            $text .= "\n\n另外单独授权了 " . count($pinned) . " 条（不在上面的范围内，但可以读取）：\n";
+            $iph = implode(',', array_fill(0, count($pinned), '?'));
+            $prows = all(
+                'SELECT id, kind, title, question FROM ' . tbl('entries') . ' WHERE id IN (' . $iph . ')',
+                $pinned
+            );
+            foreach ($prows as $pr) {
+                $label = (string)($pr['title'] ?: $pr['question']);
+                $text .= '- [id:' . (int)$pr['id'] . '] ' . ($pr['kind'] === 'doc' ? '文档' : '问答')
+                    . ' :: ' . mb_substr(trim($label), 0, 60, 'UTF-8') . "\n";
+            }
+        }
         mcp_tool_ok($text);
     }
 
@@ -246,11 +267,14 @@ function mcp_call_tool(string $name, array $args, array $caps, array $user): voi
         $limit = (int)($args['limit'] ?? 8);
         $limit = max(1, min(20, $limit));
         $kindRaw = (string)($args['kind'] ?? '');
-        $kind = in_array($kindRaw, ['qa', 'doc'], true) ? $kindRaw : '';
+        $kind = in_array($kindRaw, ['qa', 'doc', 'sheet', 'datatable'], true) ? $kindRaw : '';
         // 不指定 group_id 时在全部可读组里搜——多选 Key 的默认行为。
         // 只搜主分组会让「绑了三个组却只搜到一个」变成静默漏结果，最难发现。
         $scope = $wantG > 0 && caps_can_read($caps, $wantG) ? [$wantG] : $caps['read_ids'];
-        $res = search_entries($q, $scope, $kind, $limit, 0);
+        // 单条授权（3.0.0）：没指定 group_id 时把白名单并进来，否则 Agent
+        // 永远搜不到「单独勾给它的那篇文档」——它不在任何授权子树里。
+        $scopeEntries = $wantG > 0 ? [] : ($caps['read_entry_ids'] ?? []);
+        $res = search_entries($q, $scope, $kind, $limit, 0, $scopeEntries);
         if (!$res['items']) {
             mcp_tool_ok('没有检索到相关内容。可以换个说法再试，或直接告诉用户「知识库里没有」。');
         }
@@ -273,8 +297,8 @@ function mcp_call_tool(string $name, array $args, array $caps, array $user): voi
         if (!$row) {
             mcp_tool_fail('id=' . $id . ' 的条目不存在或已删除。');
         }
-        if (!caps_can_read($caps, (int)$row['group_id'])) {
-            mcp_tool_fail('id=' . $id . ' 不在当前 Key 绑定的知识库里。');
+        if (!caps_can_read_entry($caps, $row)) {
+            mcp_tool_fail('id=' . $id . ' 不在当前 Key 的授权范围内。');
         }
         $text = mcp_render_entry($row, 100000);
         // 外链视频（2.8.2）：条目上挂的视频也一并告诉 Agent，
@@ -306,12 +330,12 @@ function mcp_call_tool(string $name, array $args, array $caps, array $user): voi
         $since = trim((string)($args['since'] ?? ''));
         $limit = max(1, min(200, (int)($args['limit'] ?? 100)));
         $scope = $wantG > 0 && caps_can_read($caps, $wantG) ? [$wantG] : $caps['read_ids'];
-        if (!$scope) {
-            mcp_tool_ok('这个 Key 没有可读分组。');
+        $scopeEntries = $wantG > 0 ? [] : ($caps['read_entry_ids'] ?? []);
+        if (!$scope && !$scopeEntries) {
+            mcp_tool_ok('这个 Key 没有可读范围。');
         }
-        $in = implode(',', array_fill(0, count($scope), '?'));
-        $sql = 'SELECT * FROM ' . tbl('entries') . ' WHERE group_id IN (' . $in . ')';
-        $p = $scope;
+        [$scopeSql, $p] = scope_where($scope, $scopeEntries);
+        $sql = 'SELECT * FROM ' . tbl('entries') . ' WHERE ' . $scopeSql;
         if ($since !== '') {
             $sql .= ' AND updated_at > ?';
             $p[] = $since;

@@ -16,103 +16,250 @@ declare(strict_types=1);
  */
 
 /**
- * Key 绑定的分组集合。
+ * Key 绑定的节点及其**节点级**读写标记。
  *
- * 两条路径：
- *   连接表 api_key_groups 有行 → 用它（新 Key，以及迁移回填过的老 Key）
- *   连接表没行 → 退回 api_keys.group_id（兜底）
+ * 返回 `[groupId => ['read'=>bool,'write'=>bool,'explicit'=>bool]]`
  *
- * 为什么必须留兜底：迁移里回填是在**老代码**上跑的，万一某个站点回填失败
- * （MySQL 5.x 建唯一索引失败、或在回填中途被打断），不能因此让现有 Agent
- * 集体失联。多一层判断的成本是一次查询，代价是「升级不会把线上跑着的
- * 自动化全部弄挂」，这个交换划算。
+ * 3.0.0 之前这里是「只返回 id 列表」，读写由 Key 的全局开关统一决定。
+ * 现在每个节点可以单独勾读写（分级授权），所以必须把标记一起带出来。
+ *
+ * `explicit` 表示「这一行是用户明确勾的节点」还是「从 api_keys.group_id 兜底来的」。
+ * 兜底行继承 Key 的全局开关，与 2.x 行为一致；显式行用自己那两个字段。
+ *
+ * 节点列可能为 NULL（迁移没跑成功的老站）：NULL 时退回 Key 全局开关，
+ * 不让「迁移失败」变成「权限突然变了」。
  */
-function key_group_ids(array $key): array
+function key_bindings(array $key): array
 {
     $kid = (int)($key['id'] ?? 0);
-    $ids = [];
+    $out = [];
+
     if ($kid > 0) {
-        foreach (all('SELECT group_id FROM ' . tbl('api_key_groups') . ' WHERE key_id = ?', [$kid]) as $r) {
+        $rows = all(
+            'SELECT group_id, node_read, node_write FROM ' . tbl('api_key_groups') . ' WHERE key_id = ?',
+            [$kid]
+        );
+        foreach ($rows as $r) {
             $g = (int)$r['group_id'];
-            if ($g > 0) {
-                $ids[$g] = true;
+            if ($g <= 0) {
+                continue;
             }
+            $nr = $r['node_read'];
+            $nw = $r['node_write'];
+            // 节点列为 NULL → 老数据，退回全局开关
+            $read = $nr === null ? (bool)(int)$key['can_read'] : (bool)(int)$nr;
+            $write = $nw === null ? (bool)(int)$key['can_write'] : (bool)(int)$nw;
+            if ($write) {
+                $read = true; // 能写必然能读
+            }
+            $out[$g] = ['read' => $read, 'write' => $write, 'explicit' => true];
         }
     }
-    if (!$ids) {
+
+    // 连接表为空 → 退回 api_keys.group_id（迁移没跑成功的老站）
+    if (!$out) {
         $g = (int)($key['group_id'] ?? 0);
         if ($g > 0) {
-            $ids[$g] = true;
+            $write = (bool)(int)$key['can_write'];
+            $out[$g] = [
+                'read'     => (bool)(int)$key['can_read'] || $write,
+                'write'    => $write,
+                'explicit' => false,
+            ];
         }
     }
-    $out = array_keys($ids);
+    return $out;
+}
+
+/** 兼容旧调用：只要 id 列表 */
+function key_group_ids(array $key): array
+{
+    $out = array_keys(key_bindings($key));
     sort($out);
     return $out;
 }
 
 /**
- * Key 的有效能力：分组集合 + 读 + 写（与用户自身权限取交集）。
+ * Key 单独勾的**条目**白名单（3.0.0）。
  *
- * 只承认该用户**实际有权限**的分组：Key 绑了 A 组，但这个成员关系后来被撤了，
- * 就不该继续从 A 组读数据。读权限是写权限的前提——能写却看不见自己写了什么
+ * 返回 `[entryId => ['read'=>bool,'write'=>bool]]`。
+ *
+ * 为什么条目单独一张表、单独一个函数：条目不是树的节点，没有下级可展开，
+ * 语义跟 api_key_groups 完全不同——那边是「范围」，这里是「这一条」。
+ * 硬把两者塞进一个函数只会让每个调用点都得判断「这个 id 是组还是条目」。
+ *
+ * 表不存在时（迁移没跑成功的老站）返回空数组，绝不让「升级不完整」
+ * 变成「整把 Key 全都 500」——那比少一条授权严重得多。
+ */
+function key_entry_bindings(array $key): array
+{
+    $kid = (int)($key['id'] ?? 0);
+    if ($kid <= 0) {
+        return [];
+    }
+    try {
+        $rows = all(
+            'SELECT entry_id, node_read, node_write FROM ' . tbl('api_key_entries') . ' WHERE key_id = ?',
+            [$kid]
+        );
+    } catch (Throwable $e) {
+        return [];
+    }
+    $out = [];
+    foreach ($rows as $r) {
+        $eid = (int)$r['entry_id'];
+        if ($eid <= 0) {
+            continue;
+        }
+        $read  = $r['node_read'] === null ? true : (bool)(int)$r['node_read'];
+        $write = (bool)(int)($r['node_write'] ?? 0);
+        if ($write) {
+            $read = true; // 能写必然能读
+        }
+        if ($read) {
+            $out[$eid] = ['read' => true, 'write' => $write];
+        }
+    }
+    return $out;
+}
+
+/**
+ * Key 的有效能力：节点集合 + 读 + 写（与用户自身权限取交集）。
+ *
+ * 只承认该用户**实际有权限**的节点：Key 绑了 A，但这个成员关系后来被撤了，
+ * 就不该继续从 A 读数据。读权限是写权限的前提——能写却看不见自己写了什么
  * 是很糟的体验，所以写权限会自动补上读。
  *
- * 返回的 group_id 是「主分组」（第一个有读权限的），保留给还需要单个分组的
- * 老调用点；新代码一律用 group_ids / caps_can_read() / caps_can_write()。
- * 这样即使有地方漏改，它拿到的也是一个**该 Key 真的有权**的组，
- * 不会变成越权，最坏只是「只看到一个组」。
+ * 3.0.0 的关键改动：**把授权节点展开成整棵子树**。
+ * 勾了「库A」意味着库里所有组和列都可用，否则授一个库还要逐层勾，树就没意义。
+ * 展开后的集合放在 `read_ids` / `write_ids`，search_entries() 直接吃这两个数组。
+ *
+ * `bound_ids` 保留「用户真正勾选的节点」，给界面显示「这把 Key 授权了哪几个节点」用。
+ * 界面显示展开后的几十个 id 没有意义。
+ *
+ * 返回的 group_id 是「主节点」（第一个有读权限的），保留给还需要单个值的
+ * 老调用点。这样即使有地方漏改，它拿到的也是一个**该 Key 真的有权**的节点。
  */
 function key_caps(array $key, array $user): array
 {
     $uid = (int)$user['id'];
-    $bound = key_group_ids($key);
-
-    // 逐组算权限：Key 勾了读写 ∩ 用户在该组的权限
-    $reads = [];
-    $writes = [];
-    foreach ($bound as $gid) {
-        $perm = group_perm($uid, $gid);
-        if ($perm['read']) {
-            $reads[$gid] = true;
-        }
-        if ($perm['write']) {
-            $writes[$gid] = true;
-        }
-    }
-    // 读权限是写权限的前提：能写的组一定能读，否则会出现「能写但看不见自己写了什么」
-    foreach (array_keys($writes) as $gid) {
-        $reads[$gid] = true;
-    }
-    $readIds = array_keys($reads);
-    sort($readIds);
-    $writeIds = array_keys($writes);
-    sort($writeIds);
+    $bind = key_bindings($key);
 
     $keyRead = (bool)(int)$key['can_read'];
     $keyWrite = (bool)(int)$key['can_write'];
 
-    $groupIds = $keyRead ? $readIds : [];
-    if ($keyWrite) {
-        // 只勾了写、没勾读的 Key：仍然可以写它有权写的组（老语义如此），
-        // 但不给读——列表/搜索会走 read=false 被拒。
-        foreach ($writeIds as $gid) {
-            if (!in_array($gid, $groupIds, true)) {
-                $groupIds[] = $gid;
-            }
+    $boundRead = [];   // 用户勾选且可读的节点
+    $boundWrite = [];  // 用户勾选且可写的节点
+    foreach ($bind as $gid => $b) {
+        $perm = group_perm($uid, (int)$gid);
+        // Key 的节点标记 ∩ 用户在该节点的权限
+        if ($b['read'] && $perm['read'] && $keyRead) {
+            $boundRead[(int)$gid] = true;
         }
-        sort($groupIds);
+        if ($b['write'] && $perm['write'] && $keyWrite) {
+            $boundWrite[(int)$gid] = true;
+        }
+    }
+    // 写必然含读
+    foreach (array_keys($boundWrite) as $gid) {
+        $boundRead[$gid] = true;
     }
 
+    $boundReadIds = array_keys($boundRead);
+    sort($boundReadIds);
+    $boundWriteIds = array_keys($boundWrite);
+    sort($boundWriteIds);
+
+    // 展开成整棵子树（授权库 = 授权库里所有组和列）
+    $readIds = function_exists('tree_expand_ids') ? tree_expand_ids($boundReadIds) : $boundReadIds;
+    $writeIds = function_exists('tree_expand_ids') ? tree_expand_ids($boundWriteIds) : $boundWriteIds;
+    /*
+     * 写集合也必然可读（展开后同样成立，但显式合并一次更稳）。
+     *
+     * 但只在**这把 Key 整体可读**时合并：只写 Key（can_read=0）如果也合并，
+     * read_ids 就变成非空，caps_can_read() 会对整片分组点头，
+     * 那些「先判 $caps['read'] 再逐条判」的路径虽然挡住了，
+     * 但任何一处漏判就是只写 Key 能拉全量数据——权限只能按最小面收。
+     */
+    if ($keyRead) {
+        $readSet = array_fill_keys($readIds, true);
+        foreach ($writeIds as $w) {
+            if (!isset($readSet[$w])) {
+                $readIds[] = $w;
+                $readSet[$w] = true;
+            }
+        }
+        sort($readIds);
+    } else {
+        $readIds = [];
+    }
+
+    /*
+     * 条目级白名单（3.0.0）。
+     *
+     * 与节点集合的关系是**并集**，不是交集：
+     *   可读 = 落在授权子树内的条目 ∪ 勾选的单条条目
+     * 用户的原话是「库里有组1 和一篇文档，那我授权组1 + 文档」——
+     * 组1 是范围，文档是范围外的单独一条，两者叠加。
+     *
+     * 这里也要过一遍用户自身权限：Key 勾了某条目，但用户后来被移出了那个组，
+     * 就不能再凭这条白名单读到它。判据用条目**所在分组**的 group_perm。
+     */
+    $entryBind = key_entry_bindings($key);
+    $readEntries = [];
+    $writeEntries = [];
+    if ($entryBind) {
+        $eids = array_keys($entryBind);
+        $iph = implode(',', array_fill(0, count($eids), '?'));
+        $rows = [];
+        try {
+            $rows = all(
+                'SELECT id, group_id FROM ' . tbl('entries') . ' WHERE id IN (' . $iph . ')',
+                $eids
+            );
+        } catch (Throwable $e) {
+            $rows = [];
+        }
+        $gcache = [];
+        foreach ($rows as $r) {
+            $eid = (int)$r['id'];
+            $gid = (int)$r['group_id'];
+            if (!isset($gcache[$gid])) {
+                $gcache[$gid] = group_perm($uid, $gid);
+            }
+            $perm = $gcache[$gid];
+            $b = $entryBind[$eid];
+            if ($b['read'] && $perm['read'] && $keyRead) {
+                $readEntries[$eid] = true;
+            }
+            if ($b['write'] && $perm['write'] && $keyWrite) {
+                $writeEntries[$eid] = true;
+                $readEntries[$eid] = true;
+            }
+        }
+    }
+    $readEntryIds = array_keys($readEntries);
+    sort($readEntryIds);
+    $writeEntryIds = array_keys($writeEntries);
+    sort($writeEntryIds);
+
     return [
-        // 主分组：优先取「有读权限」的第一个；没有读就取写的第一个
-        'group_id'  => $readIds[0] ?? ($writeIds[0] ?? (int)($key['group_id'] ?? 0)),
-        'group_ids' => $groupIds,
-        'read_ids'  => $keyRead ? $readIds : [],
-        'write_ids' => $keyWrite ? $writeIds : [],
-        'read'      => $keyRead && $readIds !== [],
-        'write'     => $keyWrite && $writeIds !== [],
-        'user_id'   => $uid,
-        'is_admin'  => is_admin($user),
+        // 主节点：优先取「勾选且有读权限」的第一个
+        'group_id'       => $boundReadIds[0] ?? ($boundWriteIds[0] ?? (int)($key['group_id'] ?? 0)),
+        'group_ids'      => $readIds,          // 展开后（搜索用）
+        'read_ids'       => $readIds,
+        'write_ids'      => $writeIds,
+        'bound_ids'      => array_keys($bind), // 真正勾选的节点（界面显示用）
+        'bound_read_ids' => $boundReadIds,
+        'bound_write_ids' => $boundWriteIds,
+        // 条目级白名单（3.0.0）：散落在授权范围之外的「单条」
+        'read_entry_ids'  => $readEntryIds,
+        'write_entry_ids' => $writeEntryIds,
+        'bound_entry_ids' => array_keys($entryBind),
+        'read'           => $keyRead && ($readIds !== [] || $readEntryIds !== []),
+        'write'          => $keyWrite && ($writeIds !== [] || $writeEntryIds !== []),
+        'user_id'        => $uid,
+        'is_admin'       => is_admin($user),
     ];
 }
 
@@ -129,15 +276,105 @@ function caps_can_write(array $caps, int $groupId): bool
 }
 
 /**
- * 当前请求在这把 Key 范围内的「目标分组」。
+ * 这把 Key 能不能读**这一条**（3.0.0）。
  *
- * 请求体/查询串里的 group_id 一律不直接信任，只有落在 Key 的绑定集合里才采纳；
- * 否则退回主分组。这条规则代替了 2.8.1 之前「请求里的 group_id 整段忽略」的做法——
- * 多选之后用户确实需要指定「这次写到哪个组」，但指定不等于可以越界。
+ * 判据是「子树命中 **或** 条目白名单命中」。所有取单条的路由都必须换成这个，
+ * 否则「授权组1 + 文档A」里的文档A 永远读不到——组1 的子树里没有它。
  *
- * 注意：只用于**读**路径的兜底选择。写路径若请求明确指定了组而该组不在写集合内，
- * 必须硬报错（见 api.php / mcp.php 的写端点），不能静默换组——
- * 那样 Agent 会以为自己写进了 A 组，实际落在 B 组。
+ * 传整行而不是只传 id，是为了让调用点不必自己再查一次 group_id；
+ * 但调用点大多已经有了 `$row`，所以这里也接受只传 id（查一次）。
+ */
+function caps_can_read_entry(array $caps, $entry): bool
+{
+    $row = is_array($entry) ? $entry : null;
+    if ($row === null) {
+        $id = (int)$entry;
+        if ($id <= 0) {
+            return false;
+        }
+        $row = one('SELECT id, group_id FROM ' . tbl('entries') . ' WHERE id = ?', [$id]);
+        if (!$row) {
+            return false;
+        }
+    }
+    $eid = (int)($row['id'] ?? 0);
+    $gid = (int)($row['group_id'] ?? 0);
+    if ($eid > 0 && in_array($eid, $caps['read_entry_ids'] ?? [], true)) {
+        return true;
+    }
+    return caps_can_read($caps, $gid);
+}
+
+/** 这把 Key 能不能写**这一条**（3.0.0）。写必然含读，两个集合都查一次。 */
+function caps_can_write_entry(array $caps, $entry): bool
+{
+    $row = is_array($entry) ? $entry : null;
+    if ($row === null) {
+        $id = (int)$entry;
+        if ($id <= 0) {
+            return false;
+        }
+        $row = one('SELECT id, group_id FROM ' . tbl('entries') . ' WHERE id = ?', [$id]);
+        if (!$row) {
+            return false;
+        }
+    }
+    $eid = (int)($row['id'] ?? 0);
+    if ($eid > 0 && in_array($eid, $caps['write_entry_ids'] ?? [], true)) {
+        return true;
+    }
+    return caps_can_write($caps, (int)($row['group_id'] ?? 0));
+}
+
+/**
+ * 列表 / 导出 / 变更流这类「按节点整片查」的路径，需要一个统一的过滤条件。
+ *
+ * 返回 `['groups' => [...], 'entries' => [...]]`，调用方拼成
+ *   `(e.group_id IN (...) OR e.id IN (...))`
+ *
+ * 为什么不直接返回拼好的 SQL 片段：这个项目里所有条件都是参数化拼的，
+ * 返回 SQL 串会把占位符和参数顺序的耦合散到每个调用点，一处对不上就是
+ * 「要么查不到、要么越权」。返回数组，调用点自己拼，顺序由它本地决定。
+ *
+ * 为什么不在这里做「白名单里也在这些节点内的就合并掉」这种优化：
+ * OR 里重复命中的是同一行，SQL 天然去重，没必要为省几个参数引入
+ * 一段要额外查库的逻辑——那段逻辑本身出错的风险比重叠大得多。
+ */
+function caps_scope_filter(array $caps, bool $forWrite = false): array
+{
+    return [
+        'groups'  => array_values($forWrite ? ($caps['write_ids'] ?? []) : ($caps['read_ids'] ?? [])),
+        'entries' => array_values($forWrite ? ($caps['write_entry_ids'] ?? []) : ($caps['read_entry_ids'] ?? [])),
+    ];
+}
+
+/**
+ * 附件的读权限（3.0.0）。
+ *
+ * 附件本身不能被单独授权，但它挂在条目上：单独授权了某条文档，
+ * 那这条文档的附件也应该能下载——否则 Agent 读到正文里的图片链接，
+ * 一点就 404，「授权了一篇文档」这个动作在体感上是坏的。
+ *
+ * 判据：附件所在分组可读 **或** 它挂的条目在白名单里。
+ */
+function caps_can_read_attachment(array $caps, array $att): bool
+{
+    if (!empty($att['entry_id']) && in_array((int)$att['entry_id'], $caps['read_entry_ids'] ?? [], true)) {
+        return true;
+    }
+    return caps_can_read($caps, (int)($att['group_id'] ?? 0));
+}
+
+/**
+ * 当前请求在这把 Key 范围内的「目标节点」。
+ *
+ * 请求体/查询串里的 group_id 一律不直接信任，只有落在 Key 的展开集合里才采纳；
+ * 否则退回主节点。这条规则代替了 2.8.1 之前「请求里的 group_id 整段忽略」的做法——
+ * 多选之后用户确实需要指定「这次写到哪个节点」，但指定不等于可以越界。
+ *
+ * 注意：只用于**读**路径的兜底选择。写路径若请求明确指定了节点而该节点不在写集合内，
+ * 必须硬报错（见 api.php / mcp.php 的写端点），不能静默换节点——
+ * 那样 Agent 会以为自己写进了 A，实际落在 B。
  *
  * $forWrite=true 时校验的是写权限集合。
  */
@@ -151,6 +388,85 @@ function caps_target_group(array $caps, int $want, bool $forWrite = false): int
         return (int)$allowed[0];
     }
     return (int)($caps['group_id'] ?? 0);
+}
+
+/**
+ * 3.0.0：按「路径名」解析目标节点。
+ *
+ * 为什么需要：Agent 拿到的是人类的说法——「记到 项目A / 业务数据 这个组」，
+ * 而不是 id=17。让 Agent 先 kb_tree 查一遍 id 再写，多一轮对话；
+ * 而且很多 Agent 会跳过这一步直接瞎猜 id。
+ *
+ * 支持三种写法：
+ *   - 纯数字            当作 id，直接校验
+ *   - "库A/组B/列C"     按相对路径逐段匹配名字
+ *   - "组B"             在全树里按名字找，唯一命中才算成功
+ *
+ * 重名怎么办：同级重名不允许（见 node_name_taken），所以路径匹配是唯一的；
+ * 但「不同库下都有『业务数据』」很常见，所以按短名匹配时必须唯一，
+ * 命中多个就返回歧义，把候选列给 Agent 让它自己选——猜错会把内容写进别的项目。
+ */
+function caps_resolve_target(array $caps, string $spec, bool $forWrite = false): array
+{
+    $spec = trim($spec);
+    if ($spec === '') {
+        return ['id' => 0, 'error' => ''];
+    }
+    $allowed = $forWrite ? ($caps['write_ids'] ?? []) : ($caps['read_ids'] ?? []);
+
+    // 纯数字：当 id
+    if (ctype_digit($spec)) {
+        $id = (int)$spec;
+        if (in_array($id, $allowed, true)) {
+            return ['id' => $id, 'error' => ''];
+        }
+        return ['id' => 0, 'error' => '节点 id=' . $id . ' 不在这把 Key 的授权范围内'];
+    }
+
+    // 路径：从根开始逐段匹配
+    $segs = array_values(array_filter(array_map('trim', explode('/', $spec)), static fn($s) => $s !== ''));
+    if (!$segs) {
+        return ['id' => 0, 'error' => ''];
+    }
+
+    $cur = 0;
+    $matched = null;
+    foreach ($segs as $i => $seg) {
+        $cands = [];
+        if ($cur === 0) {
+            // 从根节点里找（第一段可能是库名，也可能直接是组名）
+            $rows = all('SELECT * FROM ' . tbl('groups') . ' WHERE parent_id = 0 AND name = ?', [$seg]);
+            $cands = $rows;
+            if (!$cands && count($segs) === 1) {
+                // 单段写法且不是根：全树按名字找
+                $cands = all('SELECT * FROM ' . tbl('groups') . ' WHERE name = ?', [$seg]);
+            }
+        } else {
+            $cands = all('SELECT * FROM ' . tbl('groups') . ' WHERE parent_id = ? AND name = ?', [$cur, $seg]);
+        }
+        if (!$cands) {
+            return ['id' => 0, 'error' => '找不到节点「' . implode(' / ', array_slice($segs, 0, $i + 1)) . '」'];
+        }
+        // 同一父级下重名理论上被 node_name_taken 挡住，但仍取第一个；根级可能重名
+        if (count($cands) > 1) {
+            $hint = [];
+            foreach (array_slice($cands, 0, 6) as $c) {
+                $hint[] = 'id=' . (int)$c['id'] . ' ' . tree_breadcrumb_text((int)$c['id']);
+            }
+            return ['id' => 0, 'error' => '「' . $seg . '」有多个同名节点，请改用 id 指定：' . implode('；', $hint)];
+        }
+        $cur = (int)$cands[0]['id'];
+        $matched = $cands[0];
+        // 只匹配了一段就到底了，剩下的段当作后续子级继续，不提前返回
+    }
+
+    if ($cur > 0 && in_array($cur, $allowed, true)) {
+        return ['id' => $cur, 'error' => ''];
+    }
+    return [
+        'id'    => 0,
+        'error' => '节点「' . $spec . '」(id=' . $cur . ') 不在这把 Key 的授权范围内',
+    ];
 }
 
 /** 把分组 id 列表转成「id => 名称」，给页面显示用（去掉已删除的组） */

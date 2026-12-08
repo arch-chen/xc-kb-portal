@@ -474,7 +474,7 @@ function ctrl_search(): void
 {
     $u = require_login();
     $q = get_q('q');
-    $kind = in_array(get_q('kind'), ['qa', 'doc'], true) ? get_q('kind') : '';
+    $kind = in_array(get_q('kind'), ['qa', 'doc', 'sheet', 'datatable'], true) ? get_q('kind') : '';
     $gKey = get_q('g');
     $groups = visible_groups((int)$u['id']);
     $allowed = array_map(fn($g) => (int)$g['id'], $groups);
@@ -539,6 +539,35 @@ function ctrl_group(): void
      * 完全看不出来。判定必须按 action 精确分流，不能让一个通吃分支挡在前面。
      */
     $canWrite = can_write_group((int)$u['id'], (int)$g['id']);
+    $gNodeId = (int)$g['id'];
+
+    /**
+     * 宪章保存（3.0.0）。
+     *
+     * 和 file_upload 一样必须排在通吃式 `if (is_post())` 之前，否则请求会被
+     * 「改名 / 改说明」那段抢走，表现为「保存宪章后提示『分组名称不能为空』」。
+     *
+     * 归档（清空）也走这里：传空文本就是删除宪章，不需要单独一个 action。
+     * 宪章是「可以增减和修改」的，不给删除路径等于逼用户写一句「本宪章作废」。
+     */
+    if (is_post() && post('action') === 'charter') {
+        csrf_check();
+        if (!$canWrite) {
+            flash('你在本节点没有写权限，不能改宪章', 'err');
+            redirect(u('g', ['slug' => $g['slug']]));
+        }
+        $text = (string)post('charter');
+        // 宪章是给 Agent 读的短规范，不设硬上限但留 200KB 兜底：
+        // 真有人粘一整本制度进来，超长正文会把每次 kb_charter 调用的上下文吃光。
+        if (mb_strlen($text, 'UTF-8') > 200000) {
+            flash('宪章太长了（超过 20 万字符），建议拆成多个节点分别写', 'err');
+            redirect(u('g', ['slug' => $g['slug']]));
+        }
+        tree_charter_save((int)$g['id'], $text);
+        audit('charter_save', 'group=' . $g['id'] . ' len=' . mb_strlen($text, 'UTF-8'));
+        flash(trim($text) === '' ? '宪章已清空（这个节点不再有宪章）' : '宪章已保存');
+        redirect(u('g', ['slug' => $g['slug']]));
+    }
     if (is_post() && post('action') === 'file_upload') {
         csrf_check();
         if (!$canWrite) {
@@ -631,26 +660,44 @@ function ctrl_group(): void
     $kwP = $hasQ ? [$like, $like, $like] : [];
 
     /**
-     * chips 上的数字跟着关键词走（当成分面计数），但空状态的提示需要
-     * 「不带词的总数」——所以要单独算一个 $groupTotal。
+     * 3.0.0：列表范围从「这一个节点」扩成「这棵子树」。
      *
-     * 踩过的坑：chip 用 $pg['total'] 时，切到「文件」标签后 $pg 被换成分页文件
-     * 结果，于是「全部」chip 显示的是文件数 —— 明明是问答条数。现在条目数只在
-     * 一处算：entries 表（status=1 + 本组）+ 关键词，不含 kind。
+     * 为什么必须扩：库页如果只显示直接挂在库上的条目，那必然是 0 条——
+     * 内容都在组和列里。用户点进「库A」看到空页面，会以为数据没了。
+     *
+     * 与权限的交界：展开出来的节点**只保留当前用户能读的**。
+     * 授权一个库 = 库下全部可读，所以正常情况下整棵子树都在；
+     * 但「只授权了库里的某一个组」是合法配置，那时子树里有节点读不到，
+     * 不排除就会靠这个页面把别人的内容列出来。
+     *
+     * 老数据（平铺分组）表现不变：没有子节点时 $scopeIds 只有它自己，
+     * 生成的 SQL 与 2.8.2 完全一致。
      */
+    $scopeIds = [$gNodeId];
+    $descIds = tree_descendant_ids($gNodeId);
+    if ($descIds) {
+        foreach ($descIds as $d) {
+            if (can_read_group((int)$u['id'], (int)$d)) {
+                $scopeIds[] = (int)$d;
+            }
+        }
+    }
+    $scopeIn = implode(',', array_fill(0, count($scopeIds), '?'));
+    $isMultiScope = count($scopeIds) > 1;
+
     $groupTotal = (int)val(
-        'SELECT COUNT(*) FROM ' . tbl('entries') . ' WHERE status = 1 AND group_id = ?',
-        [(int)$g['id']],
+        'SELECT COUNT(*) FROM ' . tbl('entries') . ' WHERE status = 1 AND group_id IN (' . $scopeIn . ')',
+        $scopeIds,
         0
     );
     $entryTotal = (int)val(
-        'SELECT COUNT(*) FROM ' . tbl('entries') . ' WHERE status = 1 AND group_id = ?' . $kw,
-        array_merge([(int)$g['id']], $kwP),
+        'SELECT COUNT(*) FROM ' . tbl('entries') . ' WHERE status = 1 AND group_id IN (' . $scopeIn . ')' . $kw,
+        array_merge($scopeIds, $kwP),
         0
     );
 
-    $where = 'status = 1 AND group_id = ?' . $kw;
-    $p = array_merge([(int)$g['id']], $kwP);
+    $where = 'status = 1 AND group_id IN (' . $scopeIn . ')' . $kw;
+    $p = array_merge($scopeIds, $kwP);
     if ($kind === 'qa' || $kind === 'doc') {
         $where .= ' AND kind = ?';
         $p[] = $kind;
@@ -681,16 +728,17 @@ function ctrl_group(): void
          * 两边各写一遍必错（曾经试过 str_replace 给列表拼前缀，结果把
          * `AND (name LIKE ?` 改成了 `AND a.(name LIKE ?`，语法直接崩）。
          */
-        $fwhere = 'a.group_id = ? AND a.status = 1';
-        $fp = [(int)$g['id']];
+        // 3.0.0：文件范围同样扩成整棵子树（库页看不到组里的文件就等于丢了）
+        $fwhere = 'a.group_id IN (' . $scopeIn . ') AND a.status = 1';
+        $fp = $scopeIds;
         if ($hasQ) {
             $fwhere .= " AND (a.name LIKE ? ESCAPE '\\' OR a.ext LIKE ? ESCAPE '\\')";
             $fp[] = $like;
             $fp[] = $like;
         }
         $fileTotal = (int)val(
-            'SELECT COUNT(*) FROM ' . tbl('attachments') . ' WHERE group_id = ? AND status = 1',
-            [(int)$g['id']],
+            'SELECT COUNT(*) FROM ' . tbl('attachments') . ' WHERE group_id IN (' . $scopeIn . ') AND status = 1',
+            $scopeIds,
             0
         );
         $fileHit = (int)val(
@@ -709,6 +757,36 @@ function ctrl_group(): void
         );
     }
 
+    /**
+     * 3.0.0：树相关的视图数据。
+     *
+     * crumbs：从根到当前节点，给面包屑。过滤掉自己（自己是标题）。
+     * kids：直接子节点，带「可见 / 条目数」，页面下方出卡片让用户往下钻。
+     *        没有子节点但还能再分层时，页面给「新建组 / 新建列」的入口。
+     * charter：本节点自己的宪章（不含祖先）。祖先宪章在 group.php 里单独
+     *          取一遍用于「继承自上级」的只读展示——编辑只能改自己这一层，
+     *          否则在子节点改字会莫名其妙改掉整个项目的宪章。
+     */
+    $crumbs = array_values(array_filter(
+        tree_ancestors((int)$g['id'], false),
+        static fn($r) => (int)$r['id'] !== (int)$g['id']
+    ));
+    $nodeDepth = (int)($g['depth'] ?? tree_depth_from_path((string)($g['path'] ?? '/')));
+    $kids = [];
+    foreach (tree_children((int)$g['id']) as $k) {
+        $kid = (int)$k['id'];
+        if (!can_read_group((int)$u['id'], $kid)) {
+            continue;
+        }
+        $k['kid_total'] = tree_entry_count($kid, true);
+        $k['kid_file_total'] = tree_entry_count($kid, true);
+        $kids[] = $k;
+    }
+    $charterInherited = array_values(array_filter(
+        tree_charter_chain((int)$g['id']),
+        static fn($c) => (int)$c['id'] !== (int)$g['id']
+    ));
+
     view('group', [
         'title' => $g['name'], 'group' => $g, 'rows' => $rows, 'pg' => $pg, 'kind' => $kind,
         'q' => $q,
@@ -720,6 +798,12 @@ function ctrl_group(): void
         'files' => $files, 'fileTotal' => $fileTotal, 'fileHit' => $fileHit,
         'entryTotal' => $entryTotal, 'groupTotal' => $groupTotal,
         'maxMb' => file_max_mb(), 'exts' => implode(', ', file_allowed_ext()),
+        'crumbs' => $crumbs,
+        'nodeDepth' => $nodeDepth,
+        'kids' => $kids,
+        'charter' => tree_charter((int)$g['id']),
+        'charterInherited' => $charterInherited,
+        'subtreeTotal' => tree_entry_count((int)$g['id'], true),
     ]);
 }
 
@@ -739,6 +823,9 @@ function ctrl_entry(): void
     if ($e['kind'] === 'doc') {
         redirect(u('doc', ['id' => $id]));
     }
+    if ($e['kind'] === 'sheet' || $e['kind'] === 'datatable') {
+        redirect(u('sheet', ['id' => $id]));
+    }
     $g = group_by_id((int)$e['group_id']);
     view('entry', [
         'title' => $e['title'] ?: mb_substr((string)$e['question'], 0, 40, 'UTF-8'),
@@ -748,6 +835,15 @@ function ctrl_entry(): void
         'videos' => videos_renderable(videos_of_entry($id)),
         'canWrite' => can_write_group((int)$u['id'], (int)$e['group_id']),
     ]);
+}
+
+function ctrl_sheet(): void
+{
+    $u = require_login(); $id = (int)get_q('id'); $e = entry_by_id($id);
+    if (!$e || !in_array($e['kind'], ['sheet','datatable'], true) || (int)$e['status'] !== 1) { http_response_code(404); exit('表格不存在'); }
+    if (!can_read_group((int)$u['id'], (int)$e['group_id'])) { http_response_code(403); exit('无权访问'); }
+    $g = group_by_id((int)$e['group_id']);
+    view('sheet', ['title'=>$e['title'], 'e'=>$e, 'group'=>$g, 'sheet'=>$e['kind']==='sheet'?sheet_by_entry($id):null, 'fields'=>$e['kind']==='datatable'?data_table_fields($id):[], 'records'=>$e['kind']==='datatable'?data_table_records($id):[], 'canWrite'=>can_write_group((int)$u['id'],(int)$e['group_id'])]);
 }
 
 function ctrl_doc(): void
@@ -888,39 +984,73 @@ function ctrl_keys(): void
         $action = post('action');
         if ($action === 'create') {
             /*
-             * 多选分组（2.8.2）。
+             * 分级授权（3.0.0）：表单发两份平铺列表
+             *   node_ids[]   勾了哪些节点（读）
+             *   node_write[] 其中哪些还要写
              *
-             * 表单发的是 group_ids[]，但老客户端 / 手工提交可能还是单值 group_id，
-             * 两种都收。这里只用 …[] 是因为「同一把 Key 绑哪些组」本来就是多值，
-             * 单值 name 会让浏览器只提交最后勾的那个——用户勾了三个、实际只绑一个，
-             * 而且页面不会报错。
+             * 用「存在即勾选」而不是 checkbox 的 value 位标记，是因为未勾选的
+             * checkbox 在 $_POST 里**完全不出现**，与「没这个字段」无法区分；
+             * 再叠一层 node[5][read] 的嵌套结构，在 max_input_vars 小的主机上
+             * 还会被静默截断——截断后 Key 少绑几个节点，页面不报错。
+             *
+             * 老形状（group_ids[] + can_read/can_write 全局开关）继续收，
+             * 因为 CLI 脚本与老前端还在用它；两种都传时以 node_* 为准。
              */
+            $nodesRaw = $_POST['node_ids'] ?? null;
+            $writeRaw = $_POST['node_write'] ?? null;
             $gidsRaw = $_POST['group_ids'] ?? null;
             if (!is_array($gidsRaw)) {
                 $gidsRaw = post('group_id') !== '' ? [post('group_id')] : [];
             }
+
             $gids = [];
-            foreach ($gidsRaw as $g) {
-                $g = (int)$g;
-                if ($g > 0 && !in_array($g, $gids, true)) {
-                    $gids[] = $g;
+            /** @var array<int,bool> $wantWriteAt 用户显式勾了「写」的节点 */
+            $wantWriteAt = [];
+            if (is_array($nodesRaw) && $nodesRaw) {
+                foreach ($nodesRaw as $g) {
+                    $g = (int)$g;
+                    if ($g > 0 && !in_array($g, $gids, true)) {
+                        $gids[] = $g;
+                    }
+                }
+                foreach ((array)$writeRaw as $g) {
+                    $g = (int)$g;
+                    if ($g > 0) {
+                        $wantWriteAt[$g] = true;
+                    }
+                }
+            } else {
+                foreach ($gidsRaw as $g) {
+                    $g = (int)$g;
+                    if ($g > 0 && !in_array($g, $gids, true)) {
+                        $gids[] = $g;
+                    }
+                }
+                // 老形状：全局开关 = 每个节点同一套标记
+                if (post('can_write') === '1') {
+                    foreach ($gids as $g) {
+                        $wantWriteAt[$g] = true;
+                    }
                 }
             }
+
             if (!$gids) {
-                flash('请至少选择一个分组', 'err');
+                flash('请至少勾选一个库、组、列，或单独勾一条内容', 'err');
                 redirect(u('keys'));
             }
-            $wantRead = post('can_read') === '1';
-            $wantWrite = post('can_write') === '1';
 
             /*
-             * 逐个分组校验权限，并把没权限的剔掉。
+             * 逐个节点校验权限，并把没权限的剔掉。
              *
-             * 为什么是「剔除」而不是「整单失败」：分组列表是动态的，用户勾了三个组、
+             * 为什么是「剔除」而不是「整单失败」：节点列表是动态的，用户勾了三个、
              * 提交前管理员刚好撤掉其中一个的授权，这种情况整单失败对他来说莫名其妙。
              * 但如果一个都不剩，就得明确报错——否则会生成一把什么都干不了的 Key。
+             *
+             * 注意写权限是按**节点**校验的：勾了 A 库（可写）和 B 库（只读），
+             * 那把 Key 在 A 能写、在 B 只能读。这是分级授权的核心，不能退化成
+             * 「有一个不能写就整把 Key 都不能写」——那样勾 B 就等于把 A 也废了。
              */
-            $okGids = [];
+            $okNodes = [];
             $denied = 0;
             foreach ($gids as $g) {
                 $perm = group_perm($uid, $g);
@@ -928,37 +1058,133 @@ function ctrl_keys(): void
                     $denied++;
                     continue;
                 }
-                $okGids[] = $g;
+                $okNodes[$g] = [
+                    'id'    => $g,
+                    'read'  => true,
+                    'write' => !empty($wantWriteAt[$g]) && !empty($perm['write']),
+                ];
             }
-            if (!$okGids) {
-                flash('你没有所选分组的权限', 'err');
+
+            /*
+             * 条目级勾选（3.0.0）。
+             *
+             * 与节点那套一模一样的规则：没权限的剔掉，写要单独校验。
+             * 「剔除」而不是整单失败的理由也相同（条目可能刚被删/刚被移走）。
+             *
+             * 关键点：条目所属节点**不需要**被勾。用户原话是
+             * 「库的下级有组和文档，那我授权组1 + 文档」——组1 覆盖组1，
+             * 文档可能挂在没授权的组2 下，单独勾它就是把这一条单独放出去。
+             * 所以这里只校验用户自己对**该条目所在分组**有没有权限，
+             * 不去要求节点也在 $okNodes 里。
+             */
+            $okEntries = [];
+            $eDenied = 0;
+            $entryRaw = $_POST['entry_ids'] ?? null;
+            if (is_array($entryRaw)) {
+                $entryWriteAt = [];
+                foreach ((array)($_POST['entry_write'] ?? []) as $e) {
+                    $e = (int)$e;
+                    if ($e > 0) {
+                        $entryWriteAt[$e] = true;
+                    }
+                }
+                $eids = [];
+                foreach ($entryRaw as $e) {
+                    $e = (int)$e;
+                    if ($e > 0 && !in_array($e, $eids, true)) {
+                        $eids[] = $e;
+                    }
+                }
+                if ($eids) {
+                    // 一次查全：逐条查会变成 N+1（用户可能勾几十条）
+                    $iph = implode(',', array_fill(0, count($eids), '?'));
+                    $erows = [];
+                    try {
+                        $erows = all(
+                            'SELECT id, group_id FROM ' . tbl('entries') . ' WHERE id IN (' . $iph . ')',
+                            $eids
+                        );
+                    } catch (Throwable $e) {
+                        $erows = [];
+                    }
+                    $byId = [];
+                    foreach ($erows as $er) {
+                        $byId[(int)$er['id']] = (int)$er['group_id'];
+                    }
+                    foreach ($eids as $eid) {
+                        $gidOf = $byId[$eid] ?? 0;
+                        if (!$gidOf) {
+                            $eDenied++;   // 已被删除
+                            continue;
+                        }
+                        $perme = group_perm($uid, $gidOf);
+                        if (!$perme['read'] && !$perme['write']) {
+                            $eDenied++;
+                            continue;
+                        }
+                        $okEntries[$eid] = [
+                            'id'    => $eid,
+                            'read'  => true,
+                            'write' => !empty($entryWriteAt[$eid]) && !empty($perme['write']),
+                        ];
+                    }
+                }
+            }
+
+            if (!$okNodes && !$okEntries) {
+                flash('你没有所选内容的权限', 'err');
                 redirect(u('keys'));
             }
-            // 不允许申请超出自身权限的能力
-            $canRead = $wantRead;
-            $canWrite = $wantWrite;
-            foreach ($okGids as $g) {
-                $perm = group_perm($uid, $g);
-                if (!$perm['read']) {
-                    $canRead = false;
-                }
-                if (!$perm['write']) {
-                    $canWrite = false;
+            // 有勾「写」但全被降成只读时，要说清原因，否则用户以为勾选坏了
+            $askedWrite = count($wantWriteAt) > 0;
+            $gotWrite = false;
+            foreach ($okNodes as $n) {
+                if ($n['write']) {
+                    $gotWrite = true;
                 }
             }
-            if (!$canRead && !$canWrite) {
-                flash('请至少选择读或写；写权限需要你先拥有所选分组的写权限', 'err');
-                redirect(u('keys'));
+            foreach ($okEntries as $n) {
+                if ($n['write']) {
+                    $gotWrite = true;
+                }
             }
+
             $exp = post('expires_at');
             if ($exp !== '' && !preg_match('/^\d{4}-\d{2}-\d{2}$/', $exp)) {
                 $exp = '';
             }
-            $r = issue_api_key($uid, post('name'), $okGids, $canRead, $canWrite, $exp !== '' ? $exp . ' 23:59:59' : null);
+            try {
+                $r = issue_api_key(
+                    $uid,
+                    post('name'),
+                    array_values($okNodes),
+                    true,
+                    $gotWrite,
+                    $exp !== '' ? $exp . ' 23:59:59' : null,
+                    array_values($okEntries)
+                );
+            } catch (Throwable $e) {
+                flash('生成失败：' . $e->getMessage(), 'err');
+                redirect(u('keys'));
+            }
             $_SESSION['new_key'] = $r['key'];
-            audit('create_api_key', 'id=' . $r['id'] . ' groups=' . implode(',', $okGids));
-            flash('API Key 已创建，之后随时可以在本页查看完整 Key'
-                . ($denied > 0 ? '（有 ' . $denied . ' 个分组因你没有权限已跳过）' : ''));
+            audit('create_api_key', 'id=' . $r['id'] . ' nodes=' . implode(',', array_keys($okNodes))
+                . ' entries=' . implode(',', array_keys($okEntries))
+                . ' write=' . implode(',', array_map(
+                    static fn($n) => (int)$n['id'],
+                    array_filter($okNodes, static fn($n) => $n['write'])
+                )));
+            $msg = 'API Key 已创建，之后随时可以在本页查看完整 Key';
+            if ($denied > 0) {
+                $msg .= '（有 ' . $denied . ' 个节点因你没有权限已跳过）';
+            }
+            if ($eDenied > 0) {
+                $msg .= '（有 ' . $eDenied . ' 条内容因你没有权限或已被删除已跳过）';
+            }
+            if ($askedWrite && !$gotWrite) {
+                $msg .= '。注意：你勾了「写」，但在这些内容上你自己没有写权限，所以这把 Key 是只读的';
+            }
+            flash($msg);
             redirect(u('keys'));
         }
         if ($action === 'revoke') {
@@ -984,6 +1210,76 @@ function ctrl_keys(): void
     foreach ($groups as $g) {
         $perms[(int)$g['id']] = group_perm($uid, (int)$g['id']);
     }
+
+    /**
+     * 3.0.0：可授权的节点树。
+     *
+     * 用 visible_groups() 而不是 my_groups()：后者会把「只有一个后代被授权」
+     * 的祖先补成路径容器（__access=false），在勾选框里显示出来只会让人以为
+     * 可以勾——勾了也没有权限（后端会剔掉）。visible_groups() 是「真的有权限」。
+     *
+     * 按 path 排序交给树渲染，深度优先天然正确。
+     */
+    $pickNodes = [];
+    $pickGranted = [];
+    foreach ($groups as $g) {
+        $gid = (int)$g['id'];
+        $p = $perms[$gid] ?? ['read' => false, 'write' => false];
+        if (!$p['read'] && !$p['write']) {
+            continue;
+        }
+        $pickNodes[] = $g;
+        $pickGranted[$gid] = ['read' => (bool)$p['read'], 'write' => (bool)$p['write']];
+    }
+    usort($pickNodes, static fn($a, $b) => strcmp((string)($a['path'] ?? ''), (string)($b['path'] ?? '')));
+
+    /*
+     * 可勾选的条目（3.0.0）。
+     *
+     * 只取「用户有权限的节点下的条目」，且**限量**：
+     * 一个库几千条，全铺进 DOM 会让这个页面变成几 MB、浏览器卡死。
+     * 取最近更新的 300 条，够覆盖「想单独放开某一篇规范」这种真实场景；
+     * 真正的批量授权走组级勾选（勾组=组下全部），不需要逐条勾。
+     *
+     * 为什么要带 kind 和标题：勾选列表里只显示 "#1234" 谁也认不出是哪条。
+     *
+     * 用 updated_at DESC 而不是 id DESC：用户要找的通常是「最近整理的那份文档」。
+     */
+    $pickEntries = [];
+    $pickEntryGranted = [];
+    $pickEntryTotal = 0;
+    $pickableGids = array_map(static fn($n) => (int)$n['id'], $pickNodes);
+    if ($pickableGids) {
+        $gin = implode(',', array_fill(0, count($pickableGids), '?'));
+        try {
+            $pickEntryTotal = (int)val(
+                'SELECT COUNT(*) FROM ' . tbl('entries') . ' WHERE status = 1 AND group_id IN (' . $gin . ')',
+                $pickableGids,
+                0
+            );
+            $pickEntries = all(
+                'SELECT id, group_id, kind, title, question FROM ' . tbl('entries')
+                . ' WHERE status = 1 AND group_id IN (' . $gin . ')'
+                . ' ORDER BY updated_at DESC, id DESC LIMIT 300',
+                $pickableGids
+            );
+        } catch (Throwable $e) {
+            $pickEntries = [];
+        }
+    }
+    /*
+     * 条目自己的读写权限 = 它所在分组的权限。
+     * 条目没有独立的 ACL（那是附件和条目本身，不是权限体系），
+     * 所以这里直接把 group_perm 的结果按条目铺开，供模板判断禁用态。
+     */
+    foreach ($pickEntries as $en) {
+        $gid = (int)$en['group_id'];
+        $p = $perms[$gid] ?? group_perm($uid, $gid);
+        if (!$p['read'] && !$p['write']) {
+            continue;
+        }
+        $pickEntryGranted[(int)$en['id']] = ['read' => (bool)$p['read'], 'write' => (bool)$p['write']];
+    }
     /*
      * 每把 Key 的分组清单（2.8.2）。
      *
@@ -994,8 +1290,19 @@ function ctrl_keys(): void
      * 「页面说绑了 1 个组、Agent 实际能读 2 个」这种谁也说不清的状态。
      */
     $bindByKey = [];
+    $entryByKey = [];
     foreach ($rows as $r) {
-        $bindByKey[(int)$r['id']] = key_group_ids($r);
+        $kid = (int)$r['id'];
+        $bindByKey[$kid] = key_group_ids($r);
+        /*
+         * 条目白名单（3.0.0）。列表里必须显示「还单独授权了哪几条」，
+         * 否则用户看到「分组：组1」会以为只授了组1，想不起来自己还勾过几篇——
+         * 而这几篇恰恰是最敏感的那几条（单独授权的东西总是特别的）。
+         */
+        $eids = array_keys(key_entry_bindings($r));
+        if ($eids) {
+            $entryByKey[$kid] = $eids;
+        }
     }
     $groupNames = [];
     if ($bindByKey) {
@@ -1013,6 +1320,26 @@ function ctrl_keys(): void
             }
         }
     }
+    $entryLabels = [];
+    if ($entryByKey) {
+        $allE = [];
+        foreach ($entryByKey as $es) {
+            foreach ($es as $e) {
+                $allE[$e] = true;
+            }
+        }
+        if ($allE) {
+            $ids = array_keys($allE);
+            $ph = implode(',', array_fill(0, count($ids), '?'));
+            foreach (all('SELECT id, kind, title, question FROM ' . tbl('entries') . " WHERE id IN ($ph)", $ids) as $e) {
+                $lb = trim((string)($e['title'] ?: $e['question']));
+                $entryLabels[(int)$e['id']] = [
+                    'kind'  => (string)$e['kind'],
+                    'label' => $lb !== '' ? $lb : ('#' . (int)$e['id']),
+                ];
+            }
+        }
+    }
     // 回显用的脱敏文本；旧版本创建的 Key 只有哈希，key_plain 为空，页面会提示重建
     foreach ($rows as &$r) {
         $plain = secret_decrypt((string)($r['key_plain'] ?? ''));
@@ -1023,6 +1350,10 @@ function ctrl_keys(): void
         'title' => '我的 API Key', 'rows' => $rows, 'groups' => $groups,
         'perms' => $perms, 'newKey' => $newKey,
         'bindByKey' => $bindByKey, 'groupNames' => $groupNames,
+        'entryByKey' => $entryByKey, 'entryLabels' => $entryLabels,
+        'pickNodes' => $pickNodes, 'pickGranted' => $pickGranted,
+        'pickEntries' => $pickEntries, 'pickEntryGranted' => $pickEntryGranted,
+        'pickEntryTotal' => $pickEntryTotal,
     ]);
 }
 
@@ -1197,14 +1528,41 @@ function ctrl_admin_perm(): void
     $allGroups = all('SELECT g.*, u.username AS owner_name
                       FROM ' . tbl('groups') . ' g
                       LEFT JOIN ' . tbl('users') . ' u ON u.id = g.owner_id
-                      ORDER BY g.sort, g.id');
+                      ORDER BY g.path, g.sort, g.id');
     // 私有空间不参与授权：只有归属人自己能进，管理员也不能把人塞进去
     $groups = array_values(array_filter($allGroups, fn($g) => !is_private_group($g)));
     $privateSpaces = array_values(array_filter($allGroups, fn($g) => is_private_group($g)));
+
+    /**
+     * 3.0.0：后台授权也是树。
+     *
+     * 为什么不能只给「根节点（库）」授权：项目里常常需要「只给某个组」——
+     * 比如外包只该看「参考资料」组，不该看「业务数据」。整库放出去之后
+     * 靠人自觉，一旦出事就是数据事故。
+     *
+     * 这里不做继承提示（不像 Key 页）：后台是在**配置成员权限**，
+     * 勾了库就写库这一行；勾组就写组这一行。用户读内容时由 group_perm()
+     * 按祖先链取最宽松——两处口径不同是刻意的：授权记「你被明确授了什么」，
+     * 判定算「你实际能看什么」。这也让「撤掉库的授权」不会顺手把
+     * 单独授过的组一起撤掉。
+     */
     if (is_post()) {
         csrf_check();
-        $read = (array)($_POST['read'] ?? []);
-        $write = (array)($_POST['write'] ?? []);
+        /**
+         * 收两种提交形状：
+         *   node_ids[] / node_write[]   ← 3.0.0 树形勾选（当前模板）
+         *   read[] / write[]            ← 2.x 平铺表格（老缓存模板、外部脚本）
+         * 都接受而不是只认新的：这个页面在后台，万一用户浏览器缓存了旧模板，
+         * 提交上来的是旧字段，只认新字段会因为「一个都没勾」把权限全清空——
+         * 那是灾难级误操作（一群人突然失去所有访问）。
+         */
+        if (isset($_POST['node_ids']) || isset($_POST['node_write'])) {
+            $read = (array)($_POST['node_ids'] ?? []);
+            $write = (array)($_POST['node_write'] ?? []);
+        } else {
+            $read = (array)($_POST['read'] ?? []);
+            $write = (array)($_POST['write'] ?? []);
+        }
         // 只重建「公共分组」的授权，私有空间原有的成员关系保持不动
         $privateIds = array_map(fn($g) => (int)$g['id'], $privateSpaces);
         if ($privateIds) {
@@ -1214,10 +1572,14 @@ function ctrl_admin_perm(): void
         } else {
             q('DELETE FROM ' . tbl('group_user') . ' WHERE user_id = ?', [$uid]);
         }
+        $readStr = array_map('strval', $read);
+        $writeStr = array_map('strval', $write);
         foreach ($groups as $g) {
             $gid = (int)$g['id'];
-            $r = in_array((string)$gid, array_map('strval', $read), true) ? 1 : 0;
-            $w = in_array((string)$gid, array_map('strval', $write), true) ? 1 : 0;
+            // 写必然含读：只勾了「写」而没勾「读」时，按写处理并补上读，
+            // 否则会造出「能改但看不见」的成员关系（页面列表里看不到，却能写进去）
+            $w = in_array((string)$gid, $writeStr, true) ? 1 : 0;
+            $r = (in_array((string)$gid, $readStr, true) || $w) ? 1 : 0;
             if ($r || $w) {
                 insert_row('group_user', [
                     'group_id' => $gid, 'user_id' => $uid,
@@ -1231,9 +1593,27 @@ function ctrl_admin_perm(): void
         redirect(u('admin_perm', ['uid' => $uid]));
     }
     $perms = user_perms($uid);
+    // 树渲染需要 parent_id/path/depth，$allGroups 已经带全（SELECT g.*）
+    $pickGranted = [];
+    foreach ($groups as $g) {
+        $pickGranted[(int)$g['id']] = ['read' => true, 'write' => true];
+    }
+    /*
+     * 这里**不列条目**，是刻意的。
+     *
+     * 本页授的是「成员 ↔ 节点」关系（group_user 表），而条目级白名单只存在于
+     * API Key 上（api_key_entries）。在这里也放出条目勾选，会让人以为
+     * 「把这个成员加到某篇文档」是个成立的配置——实际上成员权限是范围制的，
+     * 他要读那篇文档必须先能进它所在的组。
+     *
+     * 真要支持「成员只能看某一篇」得再建一张 group_user_entries 表，并把
+     * group_perm() 的返回结构扩成带条目集合——那是另一个功能，不在这次改造里。
+     * 把半成品摆出来比不做更糟：用户勾了、保存成功、实际不生效。
+     */
     view('admin_perm', [
         'title' => '分组授权 · ' . $user['username'], 'user' => $user,
         'groups' => $groups, 'perms' => $perms, 'privateSpaces' => $privateSpaces,
+        'pickGranted' => $pickGranted,
     ]);
 }
 
@@ -1555,7 +1935,7 @@ function ctrl_admin_content(): void
         $gid = (int)$groups[0]['id'];
     }
     $group = group_by_id($gid);
-    $kind = in_array(get_q('kind'), ['qa', 'doc'], true) ? get_q('kind') : '';
+    $kind = in_array(get_q('kind'), ['qa', 'doc', 'sheet', 'datatable'], true) ? get_q('kind') : '';
     $q = get_q('q');
     $where = 'group_id = ? AND status = 1';
     $p = [$gid];
@@ -1776,7 +2156,7 @@ function entry_edit_run(bool $inAdmin): void
         }
         $data = [
             'group_id' => $gid,
-            'kind' => post('kind', 'qa'),
+            'kind' => in_array(post('kind', 'qa'), ['qa','doc','sheet','datatable'], true) ? post('kind', 'qa') : 'qa',
             'title' => post('title'),
             'question' => post('question'),
             'body' => (string)($_POST['body'] ?? ''),
@@ -1787,6 +2167,11 @@ function entry_edit_run(bool $inAdmin): void
             flash('标题、问题、内容至少填一项', 'err');
         } else {
             $newId = save_entry($data, $e ? (int)$e['id'] : null);
+            if ($data['kind'] === 'sheet') {
+                $cells = json_decode((string)($_POST['sheet_cells'] ?? ''), true); sheet_save($newId, is_array($cells)?$cells:[], (int)post('sheet_rows','20'), (int)post('sheet_cols','10'));
+            } elseif ($data['kind'] === 'datatable') {
+                $fields = json_decode((string)($_POST['table_fields'] ?? ''), true); $records = json_decode((string)($_POST['table_records'] ?? ''), true); data_table_save($newId, is_array($fields)?$fields:[], is_array($records)?$records:[]);
+            }
             if ($data['kind'] === 'doc') {
                 $ids = array_filter(array_map('intval', (array)($_POST['links'] ?? [])));
                 save_doc_links($newId, $ids);
@@ -2246,29 +2631,78 @@ function ctrl_admin_import(): void
     ]);
 }
 
-/* ---------------- 用户自建分组 ---------------- */
+/* ---------------- 用户自建分组 / 子节点 ---------------- */
 
+/**
+ * 新建节点（3.0.0）。
+ *
+ * 同一个入口建库 / 组 / 列，靠 parent 参数区分：
+ *   parent 缺省或 0  → 建根节点（库）
+ *   parent = 某节点  → 建它的下级（组或列），层级由 tree_create() 校验
+ *
+ * 为什么要合并成一个入口而不是拆三个：
+ *   三套代码要各自维护权限、命名、slug、成员关系、审计，很快就会只改了其中两套。
+ *   层级差异全部收在 tree_create()（深度上限 + 同级重名）里，一段逻辑只写一遍。
+ */
 function ctrl_group_new(): void
 {
     $u = require_login();
+
+    /**
+     * 父节点：GET 时决定表单长什么样，POST 时决定挂到哪。
+     *
+     * 权限：必须有父节点的**写权限**才能往里建东西。否则任意登录用户
+     * 都能往别人的库里塞节点——库里所有成员都会看到，等于内容被注入。
+     * 根节点（parent=0）不需要父权限，它就是自己的私有空间。
+     */
+    $parentId = (int)get_q('parent', (string)post('parent', '0'));
+    $parent = $parentId > 0 ? group_by_id($parentId) : null;
+    if ($parentId > 0 && !$parent) {
+        http_response_code(404);
+        exit('上级节点不存在');
+    }
+    if ($parent) {
+        if (!can_write_group((int)$u['id'], $parentId)) {
+            http_response_code(403);
+            exit('你在上级节点没有写权限');
+        }
+        $pDepth = (int)($parent['depth'] ?? tree_depth_from_path((string)($parent['path'] ?? '/')));
+        if ($pDepth >= TREE_MAX_DEPTH) {
+            flash('「' . (string)$parent['name'] . '」已经是最后一级，不能再建下级', 'err');
+            redirect(u('g', ['slug' => (string)$parent['slug']]));
+        }
+    }
+
     if (is_post()) {
         csrf_check();
         $name = nick_clean(post('name'));
         $desc = post('description');
         if ($name === '') {
-            flash('分组名称不能为空', 'err');
+            flash('名称不能为空', 'err');
         } else {
-            // 私有分组的完整名称 = 昵称 · 自定义名，管理员在后台一眼看出归属
-            $full = nick_group_name(nick_of($u), $name);
-            $gid = insert_row('groups', [
-                'name' => $full,
-                'slug' => make_slug($name),
-                'description' => mb_substr($desc, 0, 480, 'UTF-8'),
-                'owner_id' => (int)$u['id'],
-                'sort' => 50,
-                'created_at' => now_str(),
-            ]);
-            // 创建者自动获得读写权限；owner_id already 标记了归属，别人不会被授权进来
+            /**
+             * 名称前缀只在根节点加。
+             *
+             * 原因：前缀是为了让管理员在后台一眼看出「这个库归谁」。
+             * 组和列继承父节点的归属，再加一遍就变成
+             * 「爱丽丝 · 项目A · 爱丽丝 · 业务数据」，只是噪声。
+             */
+            $full = $parent ? $name : nick_group_name(nick_of($u), $name);
+            try {
+                $gid = tree_create([
+                    'name' => $full,
+                    'slug' => make_slug($name),
+                    'description' => mb_substr($desc, 0, 480, 'UTF-8'),
+                    'owner_id' => (int)$u['id'],
+                    'sort' => 50,
+                ], $parentId);
+            } catch (Throwable $e) {
+                // 同级重名 / 层级超限都在 tree_create() 里抛，这里只负责转成提示
+                flash($e->getMessage(), 'err');
+                redirect(u('group_new', $parentId > 0 ? ['parent' => $parentId] : []));
+            }
+
+            // 创建者自动获得读写权限；owner_id 已标记归属，别人不会被授权进来
             insert_row('group_user', [
                 'group_id' => $gid,
                 'user_id' => (int)$u['id'],
@@ -2277,14 +2711,29 @@ function ctrl_group_new(): void
                 'created_at' => now_str(),
             ]);
             perm_flush((int)$u['id']);
-            perm_flush((int)$u['id']);
-            audit('create_group_by_user', 'id=' . $gid . ' ' . $name);
-            flash('分组已创建。它是你的私有空间，只有你能访问');
+            audit('create_group_by_user', 'id=' . $gid . ' parent=' . $parentId . ' ' . $name);
             $g = group_by_id($gid);
+            $lv = tree_level_name((int)($g['depth'] ?? 0));
+            flash($parent
+                ? $lv . '「' . $name . '」已建好，在「' . (string)$parent['name'] . '」下面'
+                : '知识库已创建。它是你的私有空间，只有你能访问');
             redirect(u('g', ['slug' => $g['slug']]));
         }
     }
-    view('group_new', ['title' => '新建分组']);
+
+    $parentCrumbs = $parent ? tree_ancestors($parentId, true) : [];
+    $parentDepth = $parent
+        ? (int)($parent['depth'] ?? tree_depth_from_path((string)($parent['path'] ?? '/')))
+        : -1;
+    $newDepth = $parentDepth + 1;
+
+    view('group_new', [
+        'title' => $parent ? ('新建' . tree_level_name($newDepth)) : '新建知识库',
+        'parent' => $parent,
+        'parentCrumbs' => $parentCrumbs,
+        'newDepth' => $newDepth,
+        'newLevelName' => tree_level_name($newDepth),
+    ]);
 }
 
 /**

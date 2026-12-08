@@ -115,6 +115,46 @@ function group_perm(int $userId, int $groupId): array
     if ($userId > 0 && group_owner_id($groupId) === 0 && is_admin_user($userId)) {
         return ['read' => true, 'write' => true];
     }
+
+    /**
+     * 3.0.0：三级树——权限从祖先链继承，**取最宽松的那一层**。
+     *
+     * 语义是「被授权 库A 的人，自动能读库A 下面所有组和列」。
+     * 否则授一个库要逐个把下面的组和列都勾一遍，树就没有意义了。
+     *
+     * 取最宽松而不是最严格，是因为这三层表达的是**范围**不是**限制**：
+     * 你被加到「库A」说明你能看整个库；再单独把你加到「列C」并给写权限，
+     * 是「在 C 上多给你一点」，不是「在 C 上收回别的」。
+     * 想做「C 只读」的人，正确做法是不给他 A 库的写权限。
+     *
+     * 老数据（单层分组）走这里时 ancestors 只有自己一个，行为与 2.x 完全一致。
+     */
+    if ($userId > 0) {
+        $ids = function_exists('tree_ancestor_ids') ? tree_ancestor_ids($groupId) : [$groupId];
+        if (!$ids) {
+            $ids = [$groupId];
+        }
+        $perms = user_perms($userId);
+        $read = false;
+        $write = false;
+        foreach ($ids as $aid) {
+            $p = $perms[$aid] ?? null;
+            if (!$p) {
+                continue;
+            }
+            if (!empty($p['read'])) {
+                $read = true;
+            }
+            if (!empty($p['write'])) {
+                $read = true; // 能写必然能读
+                $write = true;
+            }
+        }
+        if ($read || $write) {
+            return ['read' => $read, 'write' => $write];
+        }
+    }
+
     $p = user_perms($userId)[$groupId] ?? null;
     return $p ?: ['read' => false, 'write' => false];
 }
@@ -130,37 +170,103 @@ function can_write_group(int $userId, int $groupId): bool
 }
 
 /**
- * 「我的分组」：永远按前台口径（自己建的 + 被授权的），不受后台上下文影响。
+ * 「我的节点」：永远按前台口径（自己建的 + 被授权的），不受后台上下文影响。
  * 左侧栏专用——管理员在后台页面时侧栏也不该突然列出全站分组。
  *
  * 2.6.4：管理员额外带上共享分组。这个 SQL 不走 group_perm()，
  * 所以光改 group_perm() 是不够的——权限放开了、侧栏还是列不出来。
  * 两个地方必须一起改，否则会出现「点得进去但侧栏看不见」这种更奇怪的状态。
+ *
+ * 3.0.0（三级树）新增一条：**把被授权节点的祖先链也带上**。
+ *
+ * 为什么必须带祖先：只被授权「列C」的人，如果侧栏只列 C，那么 C 在树里是孤儿——
+ * 看不到它在哪个库、哪个组下面，面包屑也拼不出来（面包屑要走祖先链取名）。
+ * 但带祖先会带来一个副作用：如果把这些祖先当成「有权访问」，等于顺手放开了
+ * 整个库的读权限。所以返回的行里额外标 `__access` / `__read` / `__write`：
+ *   - `__access=true`  = 这个人能在侧栏看到它（自身或后代被授权）
+ *   - `__access=false` = 只是路径容器，点进去要按真实权限判（页面会 403 或只列可见子节点）
+ * 视图按 `__access` 决定可点性，权限判定仍然只走 group_perm()，两套不混。
  */
 function my_groups(int $userId): array
 {
     if ($userId <= 0) {
         return [];
     }
-    if (is_admin_user($userId)) {
-        return all(
+    $isAdmin = is_admin_user($userId);
+
+    if ($isAdmin) {
+        $rows = all(
             'SELECT g.* FROM ' . tbl('groups') . ' g
              WHERE g.owner_id = ?
                 OR COALESCE(g.owner_id, 0) = 0
                 OR EXISTS (SELECT 1 FROM ' . tbl('group_user') . ' gu
                             WHERE gu.group_id = g.id AND gu.user_id = ? AND gu.can_read = 1)
-             ORDER BY g.sort, g.id',
+             ORDER BY g.path, g.sort, g.id',
+            [$userId, $userId]
+        );
+    } else {
+        $rows = all(
+            'SELECT g.* FROM ' . tbl('groups') . ' g
+             WHERE g.owner_id = ?
+                OR EXISTS (SELECT 1 FROM ' . tbl('group_user') . ' gu
+                            WHERE gu.group_id = g.id AND gu.user_id = ? AND gu.can_read = 1)
+             ORDER BY g.path, g.sort, g.id',
             [$userId, $userId]
         );
     }
-    return all(
-        'SELECT g.* FROM ' . tbl('groups') . ' g
-         WHERE g.owner_id = ?
-            OR EXISTS (SELECT 1 FROM ' . tbl('group_user') . ' gu
-                        WHERE gu.group_id = g.id AND gu.user_id = ? AND gu.can_read = 1)
-         ORDER BY g.sort, g.id',
-        [$userId, $userId]
-    );
+
+    $direct = [];
+    foreach ($rows as $r) {
+        $direct[(int)$r['id']] = true;
+    }
+
+    // 补齐祖先：只作路径容器，不带权限
+    $extra = [];
+    foreach (array_keys($direct) as $id) {
+        $node = one('SELECT path FROM ' . tbl('groups') . ' WHERE id = ?', [$id]);
+        $path = (string)($node['path'] ?? '');
+        if ($path === '' || $path === '/') {
+            continue;
+        }
+        foreach (array_filter(explode('/', $path), static fn($s) => $s !== '') as $pid) {
+            $pid = (int)$pid;
+            if ($pid > 0 && !isset($direct[$pid])) {
+                $extra[$pid] = true;
+            }
+        }
+    }
+
+    if ($extra) {
+        $in = implode(',', array_fill(0, count($extra), '?'));
+        foreach (all('SELECT * FROM ' . tbl('groups') . ' WHERE id IN (' . $in . ')', array_keys($extra)) as $r) {
+            $rows[] = $r;
+        }
+    }
+
+    // 按 path 重排（深度优先），并打上可访问标记
+    usort($rows, static function ($a, $b) {
+        $pa = (string)($a['path'] ?? '');
+        $pb = (string)($b['path'] ?? '');
+        if ($pa === $pb) {
+            return ((int)($a['sort'] ?? 0) <=> (int)($b['sort'] ?? 0)) ?: ((int)$a['id'] <=> (int)$b['id']);
+        }
+        return strcmp($pa, $pb);
+    });
+
+    $out = [];
+    $seen = [];
+    foreach ($rows as $r) {
+        $id = (int)$r['id'];
+        if (isset($seen[$id])) {
+            continue;
+        }
+        $seen[$id] = true;
+        $r['__access'] = isset($direct[$id]);
+        $r['__read'] = $r['__access'];
+        $r['__write'] = $r['__access'] ? can_write_group($userId, $id) : false;
+        $out[] = $r;
+    }
+    return $out;
 }
 
 /**

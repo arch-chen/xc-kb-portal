@@ -46,6 +46,95 @@
     });
   }
 
+  /* ============ 侧栏树折叠（3.0.0） ============
+   * 折叠状态只存在浏览器本地：它是「我现在关注哪个库」的临时导航偏好，
+   * 不是数据。存服务端会引出「换设备要不要同步」「并发写谁赢」一堆问题，
+   * 而收益只是「换个浏览器记得我上次收起了哪个节点」—— 不值得。
+   *
+   * 无 JS 时必须全展开：CSS 里 .side-tree-kids 默认 display:none，
+   * 靠 <html class="js-tree"> 才启用折叠。这里第一件事就是打这个类，
+   * 早了会闪一下，所以在 DOM 就绪后立刻做，不动画。
+   */
+  (function sideTree() {
+    var root = document.documentElement;
+    var nodes = document.querySelectorAll('.side-tree-toggle[data-tree-toggle]');
+    if (!nodes.length) return;
+    root.classList.add('js-tree');
+
+    var KEY = 'kb-tree-collapsed';
+    var collapsed = {};
+    try {
+      var raw = localStorage.getItem(KEY);
+      if (raw) collapsed = JSON.parse(raw) || {};
+    } catch (e) { collapsed = {}; }
+
+    function save() {
+      try { localStorage.setItem(KEY, JSON.stringify(collapsed)); } catch (e) {}
+    }
+
+    function setOpen(id, open) {
+      var kids = document.querySelector('.side-tree-kids[data-tree-kids="' + id + '"]');
+      var btn = document.querySelector('.side-tree-toggle[data-tree-toggle="' + id + '"]');
+      if (kids) kids.classList.toggle('open', open);
+      if (btn) {
+        btn.classList.toggle('open', open);
+        btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+      }
+    }
+
+    // 初始态：服务端已按「当前节点祖先链」把要展开的加了 .open；
+    // 本地记录只用来收起那些用户主动收起的，且**不能盖掉当前路径**
+    for (var i = 0; i < nodes.length; i++) {
+      var id = nodes[i].getAttribute('data-tree-toggle');
+      var serverOpen = nodes[i].classList.contains('open');
+      if (Object.prototype.hasOwnProperty.call(collapsed, id)) {
+        // 当前页所在的那条链必须强制展开，否则用户看不到自己在哪
+        if (serverOpen && collapsed[id]) {
+          // serverOpen 只表示「是当前路径」，这种情况下不尊重本地的收起
+          setOpen(id, true);
+          delete collapsed[id];
+        } else {
+          setOpen(id, !collapsed[id]);
+        }
+      } else {
+        setOpen(id, serverOpen);
+      }
+    }
+
+    root.addEventListener('click', function (ev) {
+      var btn = ev.target.closest ? ev.target.closest('.side-tree-toggle[data-tree-toggle]') : null;
+      if (!btn) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      var id = btn.getAttribute('data-tree-toggle');
+      var willOpen = !btn.classList.contains('open');
+      setOpen(id, willOpen);
+      // 展开时把记录删掉（默认就是展开），收起时才写 —— 记录表不会越长越大
+      if (willOpen) {
+        delete collapsed[id];
+      } else {
+        collapsed[id] = true;
+      }
+      save();
+    });
+
+    // 键盘：折叠箭头本来就是 <button>，Enter/Space 天然可用；
+    // 这里补 ↑↓ 在上一个/下一个节点之间移动焦点，避免一路 Tab 过几十个节点
+    root.addEventListener('keydown', function (ev) {
+      if (ev.key !== 'ArrowDown' && ev.key !== 'ArrowUp') return;
+      var cur = ev.target;
+      if (!cur || !cur.classList || !cur.classList.contains('side-tree-toggle')) return;
+      var all = document.querySelectorAll('.side-tree-toggle[data-tree-toggle]');
+      var idx = Array.prototype.indexOf.call(all, cur);
+      if (idx < 0) return;
+      var next = all[idx + (ev.key === 'ArrowDown' ? 1 : -1)];
+      if (next) {
+        ev.preventDefault();
+        next.focus();
+      }
+    });
+  })();
+
   // 复制新 Key
   var copyBtn = document.getElementById('copyKey');
   if (copyBtn) {
@@ -228,48 +317,171 @@
     });
   }
 
-  /* 建 Key 时按用户实际权限禁用「写」。
-     2.8.2 起绑定分组是多选（checkbox[name="group_ids[]"]），判定规则跟着变：
-     只要有**任意一个**所勾分组你只能读，整把 Key 的写权限就不可用——
-     因为 Key 的 can_write 是整把 Key 一个开关，不是逐组的，
-     允许多选之后还按「第一个组能写就放行」会让 Agent 一头撞在
-     另一个只读组上，报错信息还看不懂。 */
-  var groupBoxes = document.querySelectorAll('input[name="group_ids[]"]');
-  var canWrite = document.getElementById('canWrite');
-  var canRead = document.getElementById('canRead');
-  var hint = document.getElementById('scopeHint');
-  if (groupBoxes.length && canWrite && canRead) {
-    var sync = function () {
-      var picked = 0, readOnly = 0, noWrite = 0;
-      Array.prototype.forEach.call(groupBoxes, function (b) {
-        if (!b.checked) return;
-        picked++;
-        if (b.getAttribute('data-write') !== '1') readOnly++;
-        if (b.getAttribute('data-read') !== '1') noWrite++;
-      });
-      // 一个都没勾时不禁用，让用户能看到提示而不是对着灰按钮发懵
-      var canW = picked > 0 && readOnly === 0;
-      canWrite.disabled = !canW;
-      if (!canW) canWrite.checked = false;
-      if (hint) {
-        if (picked === 0) {
-          hint.textContent = '先勾选至少一个分组。';
-        } else if (readOnly > 0) {
-          hint.textContent = '所选的 ' + picked + ' 个分组里有 ' + readOnly
-            + ' 个你只有读权限，写入选项已禁用；想写入就只勾可读写的分组。';
-        } else {
-          hint.textContent = '所选的 ' + picked + ' 个分组你都能写，勾上「写入」后 Agent 才能新增或修改内容。';
+  /* ============ 建 Key 的树形分级勾选（3.0.0） ============
+   * 3.0.0 之前这里是一对全局「读 / 写」开关，勾组多选后只有「全部都能写」
+   * 才允许勾写。那个模型现在不成立了：写权限是**逐节点**的，
+   * 勾 A 库写 + B 库只读是合法且常见的配置。
+   *
+   * 这里只做三件纯前端的事，权限判定一律以服务端为准：
+   *   ① 未勾「读」的行，它的「写」自动取消并禁用（写必然含读）
+   *   ② 勾了上级时给下级标一个视觉提示（不影响提交，服务端按继承算）
+   *   ③ 汇总已勾节点数，让人提交前知道自己授了多大范围
+   */
+  (function treePick() {
+    var box = document.getElementById('keyTreePick');
+    if (!box) return;
+
+    var rows = box.querySelectorAll('.pick-row');
+    var summary = document.getElementById('pickSummary');
+
+    function rowOf(el) {
+      return el.closest ? el.closest('.pick-row') : null;
+    }
+
+    function syncRow(row) {
+      if (!row) return;
+      var read = row.querySelector('input[name$="_ids[]"]');
+      var write = row.querySelector('input[name$="_write[]"]');
+      if (!read || !write) return;
+      // locked = 用户在这个节点本来就没有写权限（HTML 上 disabled）
+      if (write.dataset.locked === '1') {
+        write.disabled = true;
+        write.checked = false;
+        return;
+      }
+      if (!read.checked) {
+        write.checked = false;
+        write.disabled = true;
+      } else {
+        write.disabled = false;
+      }
+    }
+
+    function summarize() {
+      // 节点和条目分开数：一个是「范围」，一个是「这一条」，混在一起说
+      // 「已勾 12 个节点」会让人以为勾了 12 个库
+      var nodes = box.querySelectorAll('input[name="node_ids[]"]:checked').length;
+      var entries = box.querySelectorAll('input[name="entry_ids[]"]:checked').length;
+      var writable = box.querySelectorAll('input[name$="_write[]"]:checked').length;
+      if (!summary) return;
+      if (nodes === 0 && entries === 0) {
+        summary.textContent = '尚未勾选';
+        summary.classList.remove('err');
+        return;
+      }
+      var parts = [];
+      if (nodes > 0) parts.push(nodes + ' 个节点');
+      if (entries > 0) parts.push(entries + ' 条内容');
+      summary.textContent = '已勾 ' + parts.join(' + ')
+        + (writable > 0 ? '，其中 ' + writable + ' 个可写' : '，全部只读');
+      summary.classList.remove('err');
+    }
+
+    // 初始化：把「没勾读」的写开关先关掉（含刷新后浏览器恢复勾选的情况）
+    Array.prototype.forEach.call(rows, function (row) {
+      var write = row.querySelector('input[name$="_write[]"]');
+      var read = row.querySelector('input[name$="_ids[]"]');
+      if (!write || !read) return;
+      // 记住「这个节点本来就不允许写」——否则下面的 syncRow 会把禁用态搞混
+      if (write.disabled) write.dataset.locked = '1';
+      if (!read.checked) {
+        write.checked = false;
+      }
+      syncRow(row);
+    });
+    summarize();
+
+    box.addEventListener('change', function (ev) {
+      var t = ev.target;
+      if (!t || t.type !== 'checkbox') return;
+      var row = rowOf(t);
+      if (!row) return;
+      var isRead = /_ids\[\]$/.test(t.name);
+      if (isRead) {
+        var write = row.querySelector('input[name$="_write[]"]');
+        if (write && write.dataset.locked === '1') {
+          // 永久锁：这个节点用户本来就没写权限
+          write.disabled = true;
+          write.checked = false;
+        } else if (write) {
+          if (!t.checked) {
+            write.checked = false;
+            write.disabled = true;
+          } else {
+            write.disabled = false;
+          }
         }
       }
-    };
-    Array.prototype.forEach.call(groupBoxes, function (b) {
-      b.addEventListener('change', sync);
+      summarize();
     });
-    // 老的单选下拉若还在（旧模板缓存），也绑上，避免回退到这个页面时行为不一致
-    var groupSel = document.getElementById('keyGroup');
-    if (groupSel) groupSel.addEventListener('change', sync);
-    sync();
-  }
+
+    // 快捷：把能写的节点全勾成读写 / 清空
+    var allBtn = document.getElementById('pickAllWrite');
+    if (allBtn) {
+      allBtn.addEventListener('click', function () {
+        Array.prototype.forEach.call(rows, function (row) {
+          var read = row.querySelector('input[name$="_ids[]"]');
+          var write = row.querySelector('input[name$="_write[]"]');
+          if (!read || read.disabled) return;
+          if (!write || write.dataset.locked === '1') return; // 只处理可写的节点
+          read.checked = true;
+          write.disabled = false;
+          write.checked = true;
+        });
+        summarize();
+      });
+    }    var clearBtn = document.getElementById('pickClear');
+    if (clearBtn) {
+      clearBtn.addEventListener('click', function () {
+        Array.prototype.forEach.call(box.querySelectorAll('input[type=checkbox]'), function (b) {
+          if (!b.disabled) b.checked = false;
+        });
+        Array.prototype.forEach.call(rows, function (row) {
+          var write = row.querySelector('input[name$="_write[]"]');
+          if (write && write.dataset.locked !== '1') { write.checked = false; write.disabled = true; }
+        });
+        summarize();
+      });
+    }
+  })();
+
+  // 文档编辑器工具条：所有操作都写回 Markdown textarea，保持零依赖、可迁移、可被 Agent 直接读取
+  (function markdownEditor() {
+    var ta = document.getElementById('bodyEditor');
+    var bar = document.querySelector('[data-editor="bodyEditor"]');
+    if (!ta || !bar) return;
+    function wrap(before, after, fallback) {
+      var a = ta.selectionStart, b = ta.selectionEnd;
+      var selected = ta.value.slice(a, b) || fallback || '文本';
+      ta.setRangeText(before + selected + after, a, b, 'select');
+      ta.focus();
+    }
+    function insert(text) {
+      var a = ta.selectionStart, b = ta.selectionEnd;
+      ta.setRangeText(text, a, b, 'end'); ta.focus();
+    }
+    bar.addEventListener('click', function (ev) {
+      var btn = ev.target.closest('[data-md-action]');
+      if (!btn) return;
+      ev.preventDefault();
+      var action = btn.getAttribute('data-md-action');
+      if (action === 'heading') wrap('# ', '', '标题');
+      if (action === 'bold') wrap('**', '**', '粗体');
+      if (action === 'italic') wrap('*', '*', '斜体');
+      if (action === 'list') insert('- 列表项\n- 列表项');
+      if (action === 'table') insert('| 表头1 | 表头2 |\n| --- | --- |\n| 内容1 | 内容2 |');
+      if (action === 'image') wrap('![图片描述](', ')', 'https://');
+      if (action === 'link') wrap('[链接文字](', ')', 'https://');
+      if (action === 'quote') wrap('> ', '', '引用内容');
+      if (action === 'code') wrap('```\n', '\n```', '代码');
+      if (action === 'rule') insert('\n---\n');
+    });
+    ta.addEventListener('keydown', function (ev) {
+      if (!(ev.ctrlKey || ev.metaKey)) return;
+      if (ev.key.toLowerCase() === 'b') { ev.preventDefault(); wrap('**', '**', '粗体'); }
+      if (ev.key.toLowerCase() === 'i') { ev.preventDefault(); wrap('*', '*', '斜体'); }
+    });
+  })();
 
   // 条目编辑：切换问答/文档
   var kindSelect = document.getElementById('kindSelect');

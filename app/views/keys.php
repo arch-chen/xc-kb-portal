@@ -29,10 +29,16 @@ $tipMcp = '<p><b>ChatGPT 连接器 → 添加自定义 MCP 服务器</b>（不�
     . '连上去也写不进去。给第三方 AI 用之前想清楚：这些分组的内容会随对话一起发给对方。</p>';
 
 $tipKey = '<p>Key 只显示一次明文，之后库里留加密副本，可随时点「显示」还原。</p>'
-    . '<p><b>绑定分组</b>：可以勾多个。勾了几个，这把 Key 就能在那几个分组里活动；'
-    . '绑多个组时，Agent 在调用里传 group_id 就能指定具体用哪个，不传则一次覆盖全部。</p>'
-    . '<p><b>读 / 写</b>：读=搜索与查看，写=新增或修改条目。写权限需要你自己拥有**每一个**所勾分组的写权限，'
-    . '否则勾了也不生效——只要有一个组你只能读，整把 Key 的写权限就不会给。</p>'
+    . '<p><b>授权范围是树形的。</b>勾「库」= 库里所有组和列都可用；勾「组」= 组下所有列都可用；'
+    . '也可以只勾某个列。混着勾也行——勾「组1」+ 另一个库里的「列2」，就是这两处。</p>'
+    . '<p><b>条目也能单独勾。</b>勾了组就等于组下全部内容；只想放开组里的某一篇，'
+    . '就勾那条「文档 / 问答」。两者可以混搭：勾「组1」+「组2 里的某篇文档」，'
+    . '这把 Key 就能读组1 全部 + 组2 里那一条，组2 的其他内容读不到。</p>'
+    . '<p><b>读 / 写分别勾。</b>每一行右边的「写」是独立开关：'
+    . '勾了 A 库的写、B 库只勾读，那这把 Key 在 A 能改、在 B 只能看。'
+    . '「写」需要你自己在那个节点上本来就有写权限，否则勾了也不会生效，页面会禁用。</p>'
+    . '<p><b>宪章会自动带上。</b>Agent 用这把 Key 读任何一个节点之前，'
+    . '服务端会把从库到该节点沿途的宪章一起给它，不需要单独授权宪章。</p>'
     . '<p><b>有效期</b>留空即永久。到期或吊销后，用它的 Agent 会立刻失效。</p>';
 ?>
 
@@ -142,36 +148,48 @@ $tipKey = '<p>Key 只显示一次明文，之后库里留加密副本，可随�
         </label>
         <?php
         /*
-         * 绑定分组改成多选（2.8.2）。
+         * 分级授权勾选（3.0.0）。
          *
-         * 用 checkbox 而不是 <select multiple>：后者在没按 Ctrl 的多选习惯下
-         * 会「勾一个丢一个」，而这里选错直接影响权限范围，不能靠用户懂浏览器。
-         * name 必须是 group_ids[]，不带 [] 的话 PHP 只会收到最后一个值。
+         * 3.0.0 之前这里是平铺的 group_ids[] + 一对全局读/写开关。
+         * 现在改成树 + 每节点独立读写，语义见 app/views/_tree_pick.php 头注。
+         *
+         * 为什么把「读」也做成勾选而不是默认全选：Key 是给 Agent 用的，
+         * 范围越明确越好排查；而且勾选本身就是「这个 Agent 该看哪里」的说明。
          */
         ?>
         <div class="field-group">
-          <div class="field-label">绑定分组<span class="tiny muted">（可多选，至少一个）</span></div>
-          <div class="group-pick">
-            <?php foreach ($groups as $g):
-                $p = $perms[(int)$g['id']] ?? ['read' => false, 'write' => false];
-                if (!$p['read'] && !$p['write']) {
-                    continue;
-                }
+          <div class="field-label">
+            授权范围
+            <span class="tiny muted">（勾库 = 含库里全部组和列；组下的「文档 / 问答」也能单独勾；右侧「写」独立勾）</span>
+          </div>
+          <div class="tree-pick" id="keyTreePick">
+            <?php
+            $pickNodes = $pickNodes ?? [];
+            $pickChecked = [];
+            $pickName = 'node';
+            $pickGranted = $pickGranted ?? [];
+            $pickCompact = false;
+            $pickEntries = $pickEntries ?? [];
+            $pickEntryChecked = [];
+            $pickEntryName = 'entry';
+            $pickEntryGranted = $pickEntryGranted ?? [];
+            $pickEntryTotal = $pickEntryTotal ?? count($pickEntries);
+            require BASE_PATH . '/app/views/_tree_pick.php';
             ?>
-              <label class="check">
-                <input type="checkbox" name="group_ids[]" value="<?= (int)$g['id'] ?>"
-                       data-read="<?= $p['read'] ? 1 : 0 ?>"
-                       data-write="<?= $p['write'] ? 1 : 0 ?>">
-                <span><?= e($g['name']) ?><span class="tiny muted">（<?= $p['write'] ? '可读写' : '只读' ?>）</span></span>
-              </label>
-            <?php endforeach; ?>
+          </div>
+          <div class="pick-actions">
+            <button type="button" class="btn sm" id="pickAllWrite"
+                    title="把你能写的节点和条目全部勾上读写">全部可写</button>
+            <button type="button" class="btn sm" id="pickClear">清空</button>
+            <span class="tiny muted" id="pickSummary">尚未勾选</span>
           </div>
         </div>
-        <div class="checks">
-          <label class="check"><input type="checkbox" name="can_read" value="1" id="canRead" checked> 读取</label>
-          <label class="check"><input type="checkbox" name="can_write" value="1" id="canWrite"> 写入</label>
+        <div class="hint">
+          写权限需要你本身在对应内容上有写权限；只勾了只读内容时，写入不会生效。
+          一个都不勾无法生成 Key。<br>
+          勾「组」等于勾这个组下的全部内容；如果只想放开组里的某一篇，就勾「组」里的那条条目——
+          两者可以混着来，比如「组1」+「组2 里的某篇文档」。
         </div>
-        <div class="hint" id="scopeHint">写权限需要你本身拥有所选分组的写权限；只勾了只读分组时，写入不会生效。</div>
         <label>有效期（留空为永久）
           <input type="date" name="expires_at">
         </label>
@@ -253,26 +271,54 @@ print(kb.search("库存清零", limit=3))</code></pre>
             <td>
               <?php
               $bind = $bindByKey[(int)$r['id']] ?? [];
-              if (!$bind) {
+              $elist = $entryByKey[(int)$r['id']] ?? [];
+              if (!$bind && !$elist) {
                   echo '<span class="tiny muted">—</span>';
-              } elseif (count($bind) === 1) {
+              } elseif (count($bind) === 1 && !$elist) {
                   $g0 = $groupNames[$bind[0]] ?? null;
                   echo e($g0['name'] ?? ('#' . $bind[0]));
               } else {
-                  // 绑了多个组：全列出来，但超过 3 个就折叠，避免一行撑爆表格
-                  $names = [];
-                  foreach ($bind as $gid) {
-                      $gg = $groupNames[$gid] ?? null;
-                      $names[] = e($gg['name'] ?? ('#' . $gid));
+                  // 绑了多个节点：全列出来，但超过 3 个就折叠，避免一行撑爆表格
+                  if ($bind) {
+                      $names = [];
+                      foreach ($bind as $gid) {
+                          $gg = $groupNames[$gid] ?? null;
+                          $names[] = e($gg['name'] ?? ('#' . $gid));
+                      }
+                      $head = array_slice($names, 0, 3);
+                      echo implode('、', $head);
+                      if (count($names) > 3) {
+                          echo '<details class="inline-more"><summary class="tiny muted">另 '
+                              . (count($names) - 3) . ' 个</summary>'
+                              . implode('、', array_slice($names, 3)) . '</details>';
+                      }
                   }
-                  $head = array_slice($names, 0, 3);
-                  echo implode('、', $head);
-                  if (count($names) > 3) {
-                      echo '<details class="inline-more"><summary class="tiny muted">另 '
-                          . (count($names) - 3) . ' 个</summary>'
-                          . implode('、', array_slice($names, 3)) . '</details>';
+                  if ($elist) {
+                      // 单独授权的条目也列出来（最多 2 条，其余折叠）——
+                      // 这几条往往是最需要被记住的「例外」，藏起来等于没授
+                      $labs = [];
+                      foreach ($elist as $eid) {
+                          $lb = $entryLabels[$eid] ?? null;
+                          $nm = $lb ? $lb['label'] : ('#' . $eid);
+                          $labs[] = '<span class="pin-kind">' . ($lb && $lb['kind'] === 'doc' ? '文档' : '问答')
+                              . '</span>' . e(mb_strlen($nm, 'UTF-8') > 18 ? mb_substr($nm, 0, 18, 'UTF-8') . '…' : $nm);
+                      }
+                      $headE = array_slice($labs, 0, 2);
+                      echo '<div class="pin-line">＋' . implode('、', $headE);
+                      if (count($labs) > 2) {
+                          echo '<details class="inline-more"><summary class="tiny muted">另 '
+                              . (count($labs) - 2) . ' 条</summary>'
+                              . implode('、', array_slice($labs, 2)) . '</details>';
+                      }
+                      echo '</div>';
                   }
-                  echo '<div class="tiny muted">共 ' . count($bind) . ' 个分组</div>';
+                  $total = count($bind) + count($elist);
+                  if ($total > 1) {
+                      $bits = [];
+                      if ($bind)   { $bits[] = count($bind) . ' 个节点'; }
+                      if ($elist)  { $bits[] = count($elist) . ' 条内容'; }
+                      echo '<div class="tiny muted">共 ' . implode(' + ', $bits) . '</div>';
+                  }
               }
               ?>
             </td>

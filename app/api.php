@@ -118,6 +118,8 @@ function api_entry_public(array $r): array
         'version'     => (int)$r['version'],
         'updated_at'  => $r['updated_at'],
         'created_at'  => $r['created_at'],
+        'sheet'       => $r['kind'] === 'sheet' ? (sheet_by_entry((int)$r['id']) ?: null) : null,
+        'data_table'  => $r['kind'] === 'datatable' ? ['fields'=>data_table_fields((int)$r['id']), 'records'=>array_map('data_table_record_data', data_table_records((int)$r['id']))] : null,
     ];
 }
 
@@ -187,7 +189,13 @@ function api_handle(): void
             'key'     => ['name' => $key['name'], 'prefix' => $key['key_prefix'], 'expires_at' => $key['expires_at']],
             'group'   => $g ? ['id' => (int)$g['id'], 'name' => $g['name'], 'slug' => $g['slug']] : null,
             'groups'  => $gl,
-            'scopes'  => ['read' => $caps['read'], 'write' => $caps['write']],
+            // 单条授权（3.0.0）：范围之外的「这一条」。Agent 靠它知道自己还能读
+            // 哪些散落的文档/问答，否则它只会按 groups 找，永远发现不了这一条。
+            'pinned'  => array_map(static fn($eid) => ['id' => (int)$eid, 'kind' => 'entry'],
+                                   $caps['read_entry_ids'] ?? []),
+            'scopes'  => ['read' => $caps['read'], 'write' => $caps['write'],
+                          'entry_read' => count($caps['read_entry_ids'] ?? []),
+                          'entry_write' => count($caps['write_entry_ids'] ?? [])],
             'entries' => $g ? group_entry_count((int)$g['id']) : 0,
             'version' => APP_VERSION,
         ]]);
@@ -235,7 +243,7 @@ function api_handle(): void
         $limit = min(50, max(1, (int)($src['limit'] ?? get_q('limit', '10'))));
         $offset = max(0, (int)($src['offset'] ?? get_q('offset', '0')));
         $kindRaw = (string)($src['kind'] ?? get_q('kind'));
-        $kind = in_array($kindRaw, ['qa', 'doc'], true) ? $kindRaw : '';
+        $kind = in_array($kindRaw, ['qa', 'doc', 'sheet', 'datatable'], true) ? $kindRaw : '';
         // 没指定 group_id 就在**全部**绑定组里搜（多选 Key 的默认行为）；
         // 指定了就只有那一个，且必须在集合里，否则按越权拒掉——静默换成别的组
         // 会让调用方以为「搜的是 A 组」，实际结果来自 B 组，比报错更难查。
@@ -244,7 +252,16 @@ function api_handle(): void
             api_fail('forbidden', '这个 Key 没有分组 #' . $wantG . ' 的读权限', 403);
         }
         $scope = $wantG > 0 ? [$wantG] : $caps['read_ids'];
-        $res = search_entries($q, $scope, $kind, $limit, $offset);
+        /*
+         * 单条授权（3.0.0）。
+         *
+         * 只在「没指定 group_id」时才把白名单并进来：
+         * 调用方明确说「只搜 #5」，就不该从别的库塞条目进来——
+         * 那会让它以为「#5 里有一篇讲这个的」。
+         * 白名单里如果本来就在 #5 里，$scope 已经覆盖到了，不并也不漏。
+         */
+        $scopeEntries = $wantG > 0 ? [] : ($caps['read_entry_ids'] ?? []);
+        $res = search_entries($q, $scope, $kind, $limit, $offset, $scopeEntries);
         $items = [];
         foreach ($res['items'] as $it) {
             $row = api_entry_public($it['entry']);
@@ -272,12 +289,12 @@ function api_handle(): void
             api_fail('forbidden', '这个 Key 没有分组 #' . $wantG . ' 的读权限', 403);
         }
         $scope = $wantG > 0 ? [$wantG] : $caps['read_ids'];
-        if (!$scope) {
+        $scopeEntries = $wantG > 0 ? [] : ($caps['read_entry_ids'] ?? []);
+        if (!$scope && !$scopeEntries) {
             json_out(['ok' => true, 'data' => [], 'meta' => ['total' => 0, 'limit' => $limit, 'offset' => $offset]]);
         }
-        $in = implode(',', array_fill(0, count($scope), '?'));
-        $sql = 'SELECT * FROM ' . tbl('entries') . ' WHERE status = 1 AND group_id IN (' . $in . ')';
-        $p = $scope;
+        [$scopeSql, $p] = scope_where($scope, $scopeEntries);
+        $sql = 'SELECT * FROM ' . tbl('entries') . ' WHERE status = 1 AND ' . $scopeSql;
         if ($kind !== '') {
             $sql .= ' AND kind = ?';
             $p[] = $kind;
@@ -285,7 +302,8 @@ function api_handle(): void
         $total = (int)val(str_replace('SELECT *', 'SELECT COUNT(*)', $sql), $p, 0);
         $rows = all($sql . ' ORDER BY updated_at DESC, id DESC LIMIT ' . $limit . ' OFFSET ' . $offset, $p);
         json_out(['ok' => true, 'data' => array_map('api_entry_public', $rows),
-            'meta' => ['total' => $total, 'limit' => $limit, 'offset' => $offset, 'groups' => $scope]]);
+            'meta' => ['total' => $total, 'limit' => $limit, 'offset' => $offset, 'groups' => $scope,
+                       'entries' => $scopeEntries]]);
     }
 
     // ---- /v1/entries/{id} ----
@@ -299,8 +317,8 @@ function api_handle(): void
             if (!$row) {
                 api_fail('not_found', '条目不存在', 404);
             }
-            if (!caps_can_read($caps, (int)$row['group_id'])) {
-                api_fail('forbidden', '该条目不在这个 Key 的分组内', 403);
+            if (!caps_can_read_entry($caps, $row)) {
+                api_fail('forbidden', '该条目不在这个 Key 的授权范围内', 403);
             }
             $data = api_entry_public($row);
             if ($row['kind'] === 'doc') {
@@ -316,8 +334,8 @@ function api_handle(): void
             }
             // 写路径必须按**写**权限判：多选之后 Key 可能对 A 组只读、对 B 组可写，
             // 沿用一个「能读就放行」会让它改到只读组的条目上。
-            if (!caps_can_write($caps, (int)$row['group_id'])) {
-                api_fail('forbidden', '该条目所在分组不在这把 Key 的写权限范围内', 403);
+            if (!caps_can_write_entry($caps, $row)) {
+                api_fail('forbidden', '该条目不在这把 Key 的写权限范围内', 403);
             }
             $b = api_body();
             $upd = [];
@@ -355,8 +373,8 @@ function api_handle(): void
             if (!$row) {
                 api_fail('not_found', '条目不存在', 404);
             }
-            if (!caps_can_write($caps, (int)$row['group_id'])) {
-                api_fail('forbidden', '该条目所在分组不在这把 Key 的写权限范围内', 403);
+            if (!caps_can_write_entry($caps, $row)) {
+                api_fail('forbidden', '该条目不在这把 Key 的写权限范围内', 403);
             }
             update_row('entries', $id, ['status' => 0, 'updated_at' => now_str()]);
             q('DELETE FROM ' . tbl('entry_grams') . ' WHERE entry_id = ?', [$id]);
@@ -375,8 +393,8 @@ function api_handle(): void
         if (!$cur) {
             api_fail('not_found', '条目不存在', 404);
         }
-        if (!caps_can_read($caps, (int)$cur['group_id'])) {
-            api_fail('forbidden', '该条目不在这个 Key 的分组内', 403);
+        if (!caps_can_read_entry($caps, $cur)) {
+            api_fail('forbidden', '该条目不在这个 Key 的授权范围内', 403);
         }
         $hist = entry_versions($id);
         $out = [];
@@ -466,18 +484,19 @@ function api_handle(): void
         $after = max(0, (int)get_q('after', '0'));
         $limit = min(500, max(1, (int)get_q('limit', '200')));
         $kindRaw = get_q('kind');
-        $kind = in_array($kindRaw, ['qa', 'doc'], true) ? $kindRaw : '';
+        $kind = in_array($kindRaw, ['qa', 'doc', 'sheet', 'datatable'], true) ? $kindRaw : '';
         $wantG = (int)get_q('group_id', '0');
         if ($wantG > 0 && !caps_can_read($caps, $wantG)) {
             api_fail('forbidden', '这个 Key 没有分组 #' . $wantG . ' 的读权限', 403);
         }
         $scope = $wantG > 0 ? [$wantG] : $caps['read_ids'];
-        if (!$scope) {
+        $scopeEntries = $wantG > 0 ? [] : ($caps['read_entry_ids'] ?? []);
+        if (!$scope && !$scopeEntries) {
             json_out(['ok' => true, 'data' => [], 'meta' => ['after' => $after, 'next_after' => $after, 'limit' => $limit, 'has_more' => false]]);
         }
-        $in = implode(',', array_fill(0, count($scope), '?'));
-        $sql = 'SELECT * FROM ' . tbl('entries') . ' WHERE group_id IN (' . $in . ') AND status = 1 AND id > ?';
-        $p = array_merge($scope, [$after]);
+        [$scopeSql, $p] = scope_where($scope, $scopeEntries);
+        $sql = 'SELECT * FROM ' . tbl('entries') . ' WHERE ' . $scopeSql . ' AND status = 1 AND id > ?';
+        $p[] = $after;
         if ($kind !== '') {
             $sql .= ' AND kind = ?';
             $p[] = $kind;
@@ -487,7 +506,7 @@ function api_handle(): void
         $next = $rows ? (int)end($rows)['id'] : $after;
         json_out(['ok' => true, 'data' => $items, 'meta' => [
             'after' => $after, 'next_after' => $next, 'limit' => $limit,
-            'has_more' => count($rows) >= $limit, 'groups' => $scope,
+            'has_more' => count($rows) >= $limit, 'groups' => $scope, 'entries' => $scopeEntries,
         ]]);
     }
 
@@ -554,9 +573,10 @@ function api_handle(): void
                     if ($did > 0) {
                         $ex = one('SELECT * FROM ' . tbl('entries') . ' WHERE id = ? AND kind = ?', [$did, 'doc']);
                         if ($ex) {
-                            // 更新已有文档属于写操作，得按它**所在分组**的写权限判
-                            if (!caps_can_write($caps, (int)$ex['group_id'])) {
-                                $errors[] = ['index' => $i, 'message' => '这条文档所在分组不在这把 Key 的写权限范围内'];
+                            // 更新已有文档属于写操作，得按这条**条目**的写权限判：
+                            // 单独勾了这一条（哪怕它所在的组没授权）也算有写权限。
+                            if (!caps_can_write_entry($caps, $ex)) {
+                                $errors[] = ['index' => $i, 'message' => '这条文档不在这把 Key 的写权限范围内'];
                                 continue;
                             }
                             snapshot_version($ex, (int)$user['id']);
@@ -634,8 +654,8 @@ function api_handle(): void
         if (!$row) {
             api_fail('not_found', '文档不存在', 404);
         }
-        if (!caps_can_read($caps, (int)$row['group_id'])) {
-            api_fail('forbidden', '该文档不在这个 Key 的分组内', 403);
+        if (!caps_can_read_entry($caps, $row)) {
+            api_fail('forbidden', '该文档不在这个 Key 的授权范围内', 403);
         }
         $data = api_entry_public($row);
         $data['items'] = array_map(fn($r) => [
@@ -662,12 +682,24 @@ function api_handle(): void
             api_fail('forbidden', '这个 Key 没有分组 #' . $wantG . ' 的读权限', 403);
         }
         $scope = $wantG > 0 ? [$wantG] : $caps['read_ids'];
-        if (!$scope) {
+        // 单条授权条目上的附件也要列出来（否则「授权了这篇文档」连它的图都看不到）
+        $scopeEntries = $wantG > 0 ? [] : ($caps['read_entry_ids'] ?? []);
+        if (!$scope && !$scopeEntries) {
             json_out(['ok' => true, 'data' => [], 'meta' => ['limit' => $limit, 'offset' => $offset]]);
         }
-        $in = implode(',', array_fill(0, count($scope), '?'));
-        $sql = 'SELECT * FROM ' . tbl('attachments') . ' WHERE group_id IN (' . $in . ') AND status = 1';
-        $par = $scope;
+        $par = [];
+        $where = [];
+        if ($scope) {
+            $in = implode(',', array_fill(0, count($scope), '?'));
+            $where[] = 'group_id IN (' . $in . ')';
+            $par = array_merge($par, $scope);
+        }
+        if ($scopeEntries) {
+            $ein = implode(',', array_fill(0, count($scopeEntries), '?'));
+            $where[] = 'entry_id IN (' . $ein . ')';
+            $par = array_merge($par, $scopeEntries);
+        }
+        $sql = 'SELECT * FROM ' . tbl('attachments') . ' WHERE (' . implode(' OR ', $where) . ') AND status = 1';
         if ($entryId > 0) {
             $sql .= ' AND entry_id = ?';
             $par[] = $entryId;
@@ -752,12 +784,13 @@ function api_handle(): void
         $targetGid = $upGid > 0 ? $upGid : (int)$caps['group_id'];
         // 挂到某个条目上时，那个条目必须在同一个组（否则文件会被挂到别的组去）
         if ($entryId) {
-            $pe = one('SELECT group_id FROM ' . tbl('entries') . ' WHERE id = ?', [$entryId]);
+            $pe = one('SELECT id, group_id FROM ' . tbl('entries') . ' WHERE id = ?', [$entryId]);
             if (!$pe) {
                 api_fail('not_found', '要挂接的条目不存在', 404);
             }
-            if (!caps_can_write($caps, (int)$pe['group_id'])) {
-                api_fail('forbidden', '要挂接的条目所在分组不在这把 Key 的写权限范围内', 403);
+            // 按**条目**判写权限：单独勾了这一条文档（它所在组没授权）也应该能往上挂文件
+            if (!caps_can_write_entry($caps, $pe)) {
+                api_fail('forbidden', '要挂接的条目不在这把 Key 的写权限范围内', 403);
             }
             $targetGid = (int)$pe['group_id'];
         }
@@ -786,7 +819,7 @@ function api_handle(): void
             api_fail('readonly', '该 API Key 没有读权限', 403);
         }
         $att = attachment_by_id((int)$m[1]);
-        if (!$att || !caps_can_read($caps, (int)$att['group_id'])) {
+        if (!$att || !caps_can_read_attachment($caps, $att)) {
             api_fail('not_found', '文件不存在', 404);
         }
         $got = attachment_fetch($att);
@@ -809,7 +842,7 @@ function api_handle(): void
             api_fail('readonly', '该 API Key 没有读权限', 403);
         }
         $att = attachment_by_id((int)$m[1]);
-        if (!$att || !caps_can_read($caps, (int)$att['group_id'])) {
+        if (!$att || !caps_can_read_attachment($caps, $att)) {
             api_fail('not_found', '文件不存在', 404);
         }
         json_out(['ok' => true, 'data' => [

@@ -103,7 +103,44 @@ function insert_row(string $table, array $data): int
     $ph = array_map(fn($c) => ':' . $c, $cols);
     $sql = 'INSERT INTO ' . tbl($table) . ' (' . implode(',', $cols) . ') VALUES (' . implode(',', $ph) . ')';
     q($sql, $data);
-    return (int)db()->lastInsertId();
+    $id = (int)db()->lastInsertId();
+
+    /**
+     * groups 的 path / depth 必须自愈（3.0.0）。
+     *
+     * 为什么放在通用插入函数里，而不是要求每个调用点都改用 tree_create()：
+     *   建分组分散在 6 个地方（注册自动建空间、CSV 导入、分组复制/迁移、
+     *   AI 工具建组、后台建组、用户前台建组）。3.0.0 已经把它们都改成走
+     *   tree_create()，但**第三方脚本和测试**仍然会直接 insert_row('groups')，
+     *   以及老站点里可能存在 3.0.0 之前遗留的 path='' 行。
+     *   path 为空的表现是「这个分组在树里彻底消失」——不在侧栏、搜索也覆盖
+     *   不到，但条目还在库里，用户会以为数据丢了，而且完全无法自查。
+     *
+     * 代价：每次建分组多一次 UPDATE。建分组是低频操作（一天几次），
+     * 而漏了它就得靠人手工跑修复脚本。划算。
+     *
+     * 只处理「没给 path」的情形；显式传了 path 的（tree_create 的回写、
+     * 迁移脚本）不覆盖，避免把正在构造的中间态改坏。
+     */
+    if ($table === 'groups' && $id > 0) {
+        $hasPath = array_key_exists('path', $data) && (string)$data['path'] !== '' && (string)$data['path'] !== '/';
+        if (!$hasPath && function_exists('tree_build_path')) {
+            try {
+                $pid = (int)($data['parent_id'] ?? 0);
+                $path = tree_build_path($id, $pid);
+                $depth = tree_depth_from_path($path);
+                update_row('groups', $id, ['path' => $path, 'depth' => $depth]);
+                // 权限缓存里可能已经有以「空 path」算出来的祖先链，必须失效
+                if (function_exists('perm_flush')) {
+                    perm_flush();
+                }
+            } catch (Throwable $e) {
+                // tree.php 未加载（极早期的安装流程）时忽略，装完会跑 tree_path_repair()
+            }
+        }
+    }
+
+    return $id;
 }
 
 function update_row(string $table, int $id, array $data): void
@@ -157,6 +194,22 @@ function schema_install(bool $fresh = false): void
         last_login_at $DT NULL
     )$ENG";
 
+    /*
+     * groups 在 3.0.0 从「单层分组」升级成「库 / 组 / 列」三级树。
+     *
+     * 新增四列，全部有默认值，**老数据一行不动就能跑**：
+     *   parent_id  上级节点，0 = 根（库）
+     *   path       物化路径 `/1/5/12/`，读子树走 LIKE 前缀索引，不靠递归 CTE
+     *   depth      层级，0=库 1=组 2=列（冗余但能让「按层筛选」走索引）
+     *   charter    宪章正文（项目规章 / 工作规范），按祖先链继承叠加
+     *
+     * 为什么用物化路径而不是纯 parent_id：宝塔老站点大量还是 MySQL 5.7，
+     * 没有 WITH RECURSIVE；而「展开一个库的全部后代」是搜索热路径，
+     * 递归查询等于每次 N 次往返。移动节点是低频操作，把成本放在写侧的取舍是对的。
+     *
+     * entries.group_id 的列名保持不变，但语义扩展成「条目挂在树的哪个节点」——
+     * 可以挂库、挂组、挂列。改列名要动 34 处调用点和全部外部脚本，收益只是名字好听。
+     */
     $tables['groups'] = "CREATE TABLE IF NOT EXISTS {T}groups (
         id $PK,
         name {$VC(120)} NOT NULL,
@@ -164,6 +217,11 @@ function schema_install(bool $fresh = false): void
         description {$VC(500)} NULL,
         owner_id $INT NOT NULL DEFAULT 0,
         sort $INT NOT NULL DEFAULT 0,
+        parent_id $INT NOT NULL DEFAULT 0,
+        path {$VC(500)} NOT NULL DEFAULT '',
+        depth $INT NOT NULL DEFAULT 0,
+        charter $TEXT NULL,
+        charter_updated_at $DT NULL,
         created_at $DT NULL
     )$ENG";
 
@@ -190,6 +248,36 @@ function schema_install(bool $fresh = false): void
         version $INT NOT NULL DEFAULT 1,
         status $TINY NOT NULL DEFAULT 1,
         created_by $INT NULL,
+        created_at $DT NULL,
+        updated_at $DT NULL
+    )$ENG";
+
+    $tables['entry_sheets'] = "CREATE TABLE IF NOT EXISTS {T}entry_sheets (
+        id $PK,
+        entry_id $INT NOT NULL,
+        sheet_name {$VC(120)} NOT NULL DEFAULT 'Sheet1',
+        row_count $INT NOT NULL DEFAULT 20,
+        col_count $INT NOT NULL DEFAULT 10,
+        cells $TEXT NULL,
+        created_at $DT NULL,
+        updated_at $DT NULL
+    )$ENG";
+
+    $tables['data_table_fields'] = "CREATE TABLE IF NOT EXISTS {T}data_table_fields (
+        id $PK,
+        entry_id $INT NOT NULL,
+        field_name {$VC(120)} NOT NULL,
+        field_type {$VC(20)} NOT NULL DEFAULT 'text',
+        field_options $TEXT NULL,
+        sort $INT NOT NULL DEFAULT 0,
+        created_at $DT NULL
+    )$ENG";
+
+    $tables['data_table_records'] = "CREATE TABLE IF NOT EXISTS {T}data_table_records (
+        id $PK,
+        entry_id $INT NOT NULL,
+        record_data $TEXT NULL,
+        sort $INT NOT NULL DEFAULT 0,
         created_at $DT NULL,
         updated_at $DT NULL
     )$ENG";
@@ -240,11 +328,52 @@ function schema_install(bool $fresh = false): void
      *
      * 为什么不把 group_id 改成逗号分隔的串：那样每条判定都要自己 split，
      * 「这把 Key 有没有 X 组权限」会退化成字符串匹配，越权只差一个手指头。
+     *
+     * 3.0.0：加 node_read / node_write，实现**节点级分级授权**。
+     *   - 老行这两个字段默认是 1/0（跟 api_keys 的全局开关一致），
+     *     语义退化成「这把 Key 在这个组里按 Key 全局开关算」，老 Key 行为不变；
+     *   - 新行可以逐节点勾：同一把 Key 在 A 库可写、在 B 库只读、在 C 列不可见。
+     *   - 授权一个上级节点 = 授权它整棵子树（在 key_caps 里展开），
+     *     所以「勾了组1 + 单独勾了文档」是两层叠加，不需要在连接表里存继承关系。
+     *
+     * 为什么不复用 api_keys.can_read/can_write：那是**整把 Key 的总开关**，
+     * 意思是「这把 Key 是不是只读的」。节点级是「在哪些节点上能读/能写」，
+     * 两者是「与」的关系，不能合成一列——合成之后就没法表达「A 库可写 B 库只读」。
      */
     $tables['api_key_groups'] = "CREATE TABLE IF NOT EXISTS {T}api_key_groups (
         id $PK,
         key_id $INT NOT NULL,
         group_id $INT NOT NULL,
+        node_read $TINY NOT NULL DEFAULT 1,
+        node_write $TINY NOT NULL DEFAULT 0,
+        created_at $DT NULL
+    )$ENG";
+
+    /*
+     * 3.0.0：**条目级**授权（单独勾某一篇文档 / 某一条问答）。
+     *
+     * 为什么必须单独一张表，而不是把条目塞进 groups 树：
+     *   groups 靠 path 物化路径做子树裁剪，条目是叶子、数量上千，塞进去会让
+     *   每次树渲染都带上一堆条目；而且条目会增删，path 得跟着重算。
+     *   条目本来就有一张自己的表，连接表是最干净的形态。
+     *
+     * 语义：`api_key_entries` 是**白名单**，`api_key_groups` 是**范围**。
+     *   最终可读 = 落在授权子树里的条目 ∪ 条目白名单里的条目。
+     *   所以「授权 组1 + 单独勾文档A（在组2里）」是成立的：
+     *   组1 下全部可读，外加组2 里的文档A 这一条。这就是用户要的混搭。
+     *
+     * 为什么条目只有 read/write 两态而没有继承：条目没有下级，不存在展开。
+     *
+     * UNIQUE(key_id, entry_id)：同一把 Key 勾两次同一条目必须幂等，
+     * 否则「保存两次」会写出两行，权限判定虽然取并集不出错，
+     * 但列表里会出现两条一模一样的行，改一把 Key 的授权会越改越乱。
+     */
+    $tables['api_key_entries'] = "CREATE TABLE IF NOT EXISTS {T}api_key_entries (
+        id $PK,
+        key_id $INT NOT NULL,
+        entry_id $INT NOT NULL,
+        node_read $TINY NOT NULL DEFAULT 1,
+        node_write $TINY NOT NULL DEFAULT 0,
         created_at $DT NULL
     )$ENG";
 
@@ -628,7 +757,7 @@ function schema_install(bool $fresh = false): void
     )$ENG";
 
     if ($fresh) {
-        $order = ['ai_agent_msgs', 'ai_agent_runs', 'pay_events', 'ai_tasks', 'ai_orders', 'redeem_logs', 'redeem_codes', 'ai_calls', 'credit_logs', 'credit_wallets', 'user_plans', 'ai_plans', 'ai_models', 'storage_jobs', 'attachment_replicas', 'attachments', 'storage_providers', 'mail_log', 'email_codes', 'audit_log', 'throttle', 'entry_versions', 'entry_grams', 'doc_links', 'entry_videos', 'system_keys', 'api_key_groups', 'api_keys', 'entries', 'group_user', 'groups', 'settings', 'users'];
+        $order = ['ai_agent_msgs', 'ai_agent_runs', 'pay_events', 'ai_tasks', 'ai_orders', 'redeem_logs', 'redeem_codes', 'ai_calls', 'credit_logs', 'credit_wallets', 'user_plans', 'ai_plans', 'ai_models', 'storage_jobs', 'attachment_replicas', 'attachments', 'storage_providers', 'mail_log', 'email_codes', 'audit_log', 'throttle', 'entry_versions', 'data_table_records', 'data_table_fields', 'entry_sheets', 'entry_grams', 'doc_links', 'entry_videos', 'system_keys', 'api_key_entries', 'api_key_groups', 'api_keys', 'entries', 'group_user', 'groups', 'settings', 'users'];
         foreach ($order as $t) {
             $pdo->exec('DROP TABLE IF EXISTS ' . tbl($t));
         }
@@ -642,12 +771,18 @@ function schema_install(bool $fresh = false): void
         'CREATE INDEX IF NOT EXISTS {T}idx_gu_user ON {T}group_user (user_id)',
         'CREATE INDEX IF NOT EXISTS {T}idx_gu_group ON {T}group_user (group_id)',
         'CREATE INDEX IF NOT EXISTS {T}idx_entries_group ON {T}entries (group_id)',
+        'CREATE INDEX IF NOT EXISTS {T}idx_sheet_entry ON {T}entry_sheets (entry_id)',
+        'CREATE INDEX IF NOT EXISTS {T}idx_dtf_entry ON {T}data_table_fields (entry_id)',
+        'CREATE INDEX IF NOT EXISTS {T}idx_dtr_entry ON {T}data_table_records (entry_id)',
         'CREATE INDEX IF NOT EXISTS {T}idx_entries_kind ON {T}entries (kind)',
         'CREATE INDEX IF NOT EXISTS {T}idx_grams ON {T}entry_grams (gram)',
         'CREATE INDEX IF NOT EXISTS {T}idx_grams_entry ON {T}entry_grams (entry_id)',
         'CREATE INDEX IF NOT EXISTS {T}idx_keys_hash ON {T}api_keys (key_hash)',
         'CREATE INDEX IF NOT EXISTS {T}idx_kg_key ON {T}api_key_groups (key_id)',
         'CREATE INDEX IF NOT EXISTS {T}idx_kg_group ON {T}api_key_groups (group_id)',
+        // 条目级授权：唯一索引兼作「重复勾选幂等」的保障
+        'CREATE UNIQUE INDEX IF NOT EXISTS {T}idx_ke_uniq ON {T}api_key_entries (key_id, entry_id)',
+        'CREATE INDEX IF NOT EXISTS {T}idx_ke_entry ON {T}api_key_entries (entry_id)',
         'CREATE INDEX IF NOT EXISTS {T}idx_ev_entry ON {T}entry_videos (entry_id)',
         'CREATE INDEX IF NOT EXISTS {T}idx_ev_group ON {T}entry_videos (group_id)',
         'CREATE INDEX IF NOT EXISTS {T}idx_syskeys_hash ON {T}system_keys (key_hash)',
@@ -758,6 +893,22 @@ function schema_install(bool $fresh = false): void
         }
     } catch (Throwable $e) {
         // 老库结构还没迁移时忽略
+    }
+
+    /*
+     * 3.0.0：全新安装时把「装好就有的那几个分组」的 path 补齐。
+     *
+     * 升级路径由 migrations/3.0.0.php 负责；这里是给 install.php 走的。
+     * 少了它，新装的站点打开侧栏是空的——不是没建分组，是 path 为空导致
+     * tree_descendant_ids() / 排序全部失效，看起来像数据丢了。
+     * tree_path_repair() 幂等，重复调用无副作用。
+     */
+    try {
+        if (function_exists('tree_path_repair')) {
+            tree_path_repair();
+        }
+    } catch (Throwable $e) {
+        // 表还没建全时忽略；安装流程后面会再调一次
     }
 }
 

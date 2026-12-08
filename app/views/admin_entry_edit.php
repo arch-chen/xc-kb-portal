@@ -29,6 +29,8 @@ $backUrl = $inAdmin ? u('admin_content', ['gid' => $group['id']]) : u('g', ['slu
         <select name="kind" id="kindSelect">
           <option value="qa" <?= !$isDoc ? 'selected' : '' ?>>问答</option>
           <option value="doc" <?= $isDoc ? 'selected' : '' ?>>文档</option>
+          <option value="sheet" <?= ($e['kind'] ?? get_q('kind')) === 'sheet' ? 'selected' : '' ?>>表格</option>
+          <option value="datatable" <?= ($e['kind'] ?? get_q('kind')) === 'datatable' ? 'selected' : '' ?>>数据表</option>
         </select>
       </label>
       <label class="grow">标题
@@ -41,8 +43,21 @@ $backUrl = $inAdmin ? u('admin_content', ['gid' => $group['id']]) : u('g', ['slu
     </label>
 
     <label>正文
-      <textarea name="body" rows="16" class="mono-input"
-        placeholder="支持简单 Markdown：# 标题、- 列表、**粗体**、`代码`、```代码块```"><?= e($e['body'] ?? '') ?></textarea>
+      <div class="editor-toolbar" data-editor="bodyEditor">
+        <button type="button" data-md-action="heading" title="插入标题">H</button>
+        <button type="button" data-md-action="bold" title="粗体"><b>B</b></button>
+        <button type="button" data-md-action="italic" title="斜体"><i>I</i></button>
+        <button type="button" data-md-action="list" title="项目列表">☷</button>
+        <button type="button" data-md-action="table" title="插入表格">▦</button>
+        <button type="button" data-md-action="image" title="插入图片">▧</button>
+        <button type="button" data-md-action="link" title="插入链接">↗</button>
+        <button type="button" data-md-action="quote" title="引用">❝</button>
+        <button type="button" data-md-action="code" title="代码块">&lt;/&gt;</button>
+        <button type="button" data-md-action="rule" title="分割线">―</button>
+        <span class="editor-toolbar-tip">支持 Markdown；表格可直接粘贴 CSV/制表符内容</span>
+      </div>
+      <textarea id="bodyEditor" name="body" rows="16" class="mono-input"
+        placeholder="支持标题、列表、表格、图片、附件链接、代码块……"><?= e($e['body'] ?? '') ?></textarea>
     </label>
 
     <div class="form row-form">
@@ -50,6 +65,14 @@ $backUrl = $inAdmin ? u('admin_content', ['gid' => $group['id']]) : u('g', ['slu
       <label>来源日期<input type="date" name="source_date" value="<?= e($e['source_date'] ?? '') ?>"></label>
     </div>
   </section>
+
+  <?php if (($e['kind'] ?? get_q('kind')) === 'sheet' || get_q('kind') === 'sheet'): $ss=$e ? sheet_by_entry((int)$e['id']) : null; $sc=$ss ? sheet_cells($ss) : []; ?>
+  <section class="panel"><h2 class="panel-title">表格内容</h2><p class="hint">可从 Excel/CSV 复制后粘贴到下方；当前版本不计算公式。</p><textarea name="sheet_cells" rows="10" placeholder="[[\"商品\",\"价格\"],[\"A\",10]]"><?= e(json_encode($sc, JSON_UNESCAPED_UNICODE)) ?></textarea><input type="hidden" name="sheet_rows" value="20"><input type="hidden" name="sheet_cols" value="10"></section>
+  <?php endif; ?>
+
+  <?php if (($e['kind'] ?? get_q('kind')) === 'datatable' || get_q('kind') === 'datatable'): $fs=$e ? data_table_fields((int)$e['id']) : []; $rs=$e ? data_table_records((int)$e['id']) : []; ?>
+  <section class="panel"><h2 class="panel-title">数据表内容</h2><p class="hint">字段格式：JSON；类型支持 text、number、date、select、checkbox。</p><label>字段定义<textarea name="table_fields" rows="5"><?= e(json_encode(array_map(fn($f)=>['name'=>$f['field_name'],'type'=>$f['field_type']],$fs),JSON_UNESCAPED_UNICODE)) ?></textarea></label><label>记录数据<textarea name="table_records" rows="8"><?= e(json_encode(array_map('data_table_record_data',$rs),JSON_UNESCAPED_UNICODE)) ?></textarea></label></section>
+  <?php endif; ?>
 
   <section class="panel" id="linksPanel" style="<?= $isDoc ? '' : 'display:none' ?>">
     <h2 class="panel-title">收录的问答（勾选后按列表顺序展示）</h2>

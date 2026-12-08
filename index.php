@@ -32,6 +32,7 @@ $routes = [
     'g'            => 'ctrl_group',
     'entry'        => 'ctrl_entry',
     'doc'          => 'ctrl_doc',
+    'sheet'        => 'ctrl_sheet',
     // 文件预览（2.8.0）：?r=view&id=附件id
     'view'         => 'ctrl_view',
     'keys'         => 'ctrl_keys',

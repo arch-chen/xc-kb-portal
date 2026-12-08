@@ -1,8 +1,13 @@
 <?php /** @var array $group @var array $rows @var array $pg @var string $kind @var string $q @var bool $canWrite @var bool $canManage @var string $ownerNick @var string $baseName @var bool $isAdmin
  *  @var array $files @var int $fileTotal @var int $fileHit @var int $entryTotal @var int $groupTotal @var int $maxMb @var string $exts
+ *  @var array $crumbs @var int $nodeDepth @var array $kids @var string $charter @var array $charterInherited @var int $subtreeTotal
  */
 $isFileTab = ($kind === 'file');
 $gSlug = (string)$group['slug'];
+$nodeLevel = tree_level_name((int)$nodeDepth);
+// 还能不能再往下建一层（库→组→列）
+$canAddChild = (int)$nodeDepth < TREE_MAX_DEPTH;
+$childLevel = tree_level_name((int)$nodeDepth + 1);
 
 /**
  * 页内所有链接都从这里拼，保证「关键词 + 标签 + 页码」三样不丢。
@@ -10,6 +15,28 @@ $gSlug = (string)$group['slug'];
  */
 $link = fn(array $extra = []) => u('g', array_merge(['slug' => $gSlug, 'kind' => $kind, 'q' => $q], $extra));
 ?>
+
+<?php /*
+  面包屑（3.0.0）。
+
+  为什么必须有：树是三级的，用户在「列」这一层看到的标题只有列名，
+  完全不知道自己站在哪个库下面。侧栏虽然也能看出层级，但侧栏是收起的，
+  而且深层的行缩进后很容易和同级看混。
+
+  分隔符用「›」不用「/」：路径名本身允许带斜杠（Agent 就是按
+  「库/组/列」写的），用斜杠做分隔会和名字里的斜杠混淆。
+*/ ?>
+<?php if ($crumbs): ?>
+<nav class="crumbs" aria-label="层级导航">
+  <?php foreach ($crumbs as $i => $c): ?>
+    <a href="<?= e(u('g', ['slug' => (string)$c['slug']])) ?>"><?= e((string)$c['name']) ?></a>
+    <span class="crumb-sep" aria-hidden="true">›</span>
+  <?php endforeach; ?>
+  <span class="crumb-cur"><?= e((string)$group['name']) ?></span>
+  <span class="crumb-lv"><?= e($nodeLevel) ?></span>
+</nav>
+<?php endif; ?>
+
 <section class="page-head">
   <div>
     <h1 class="page-title"><?= e($group['name']) ?></h1>
@@ -18,15 +45,131 @@ $link = fn(array $extra = []) => u('g', array_merge(['slug' => $gSlug, 'kind' =>
       <?php if ($ownerNick !== ''): ?>
         <span class="muted">· 创建者 <?= e($ownerNick) ?></span>
       <?php endif; ?>
+      <?php if ($kids): ?>
+        <span class="muted">· 含下级共 <?= (int)$subtreeTotal ?> 条内容</span>
+      <?php endif; ?>
     </p>
   </div>
-  <?php if ($canWrite && !$isFileTab): ?>
-    <div class="page-actions">
+  <div class="page-actions">
+    <?php if ($canAddChild && $canWrite): ?>
+      <a class="btn" href="<?= e(u('group_new', ['parent' => (int)$group['id']])) ?>">＋ 新建<?= e($childLevel) ?></a>
+    <?php endif; ?>
+    <?php if ($canWrite && !$isFileTab): ?>
       <a class="btn" href="<?= e(u('entry_edit', ['gid' => $group['id'], 'kind' => 'qa'])) ?>">＋ 新建问答</a>
       <a class="btn" href="<?= e(u('entry_edit', ['gid' => $group['id'], 'kind' => 'doc'])) ?>">＋ 新建文档</a>
-    </div>
+      <a class="btn" href="<?= e(u('entry_edit', ['gid' => $group['id'], 'kind' => 'sheet'])) ?>">＋ 新建表格</a>
+      <a class="btn" href="<?= e(u('entry_edit', ['gid' => $group['id'], 'kind' => 'datatable'])) ?>">＋ 新建数据表</a>
+    <?php endif; ?>
+  </div>
+</section>
+
+<?php /*
+  子节点卡片（3.0.0）。
+
+  和下面的条目列表是两种东西，视觉上必须分开：
+    上半屏 = 「这个节点里还有哪些子节点」（往下钻）
+    下半屏 = 「这个节点（含下列）里有哪些内容」（找东西）
+  混在一起会让用户以为组是条目的一条。
+*/ ?>
+<?php if ($kids && !$isFileTab): ?>
+<section class="kid-grid">
+  <?php foreach ($kids as $k):
+    $kDepth = (int)($k['depth'] ?? 0);
+    $kLevel = tree_level_name($kDepth);
+    $kHasKids = (bool)tree_children((int)$k['id']);
+  ?>
+    <a class="kid-card" href="<?= e(u('g', ['slug' => (string)$k['slug']])) ?>">
+      <div class="kid-card-top">
+        <span class="kid-lv lv<?= $kDepth ?>"><?= e($kLevel) ?></span>
+        <span class="kid-card-name" title="<?= e((string)$k['name']) ?>"><?= e((string)$k['name']) ?></span>
+      </div>
+      <?php if ($k['description']): ?>
+        <div class="kid-card-desc"><?= e(mb_substr((string)$k['description'], 0, 60, 'UTF-8')) ?></div>
+      <?php endif; ?>
+      <div class="kid-card-meta">
+        <?= (int)$k['kid_total'] ?> 条<?= $kHasKids ? '内容（含下级）' : '' ?>
+        <?php if (trim((string)($k['charter'] ?? '')) !== ''): ?>
+          <span class="kid-charter" title="这个节点有宪章">📜</span>
+        <?php endif; ?>
+      </div>
+    </a>
+  <?php endforeach; ?>
+</section>
+<?php endif; ?>
+
+<?php /*
+  宪章（3.0.0）——「项目规章 / 工作规范」。
+
+  放在页面最上方是因为它是**读这个库之前要先看的东西**，不是设置项。
+  但要和普通内容区分开：默认折叠（除非本节点还没写过宪章，那时展开给
+  空白编辑框当引导），否则每次进组都要滚过一大段规范才能看到内容。
+
+  权限：只有本节点可写的人能编辑；只读成员看到的是纯文本。
+  祖先的宪章只读展示——在子节点改字不应该改到整个项目的总纲。
+*/ ?>
+<section class="charter panel<?= trim((string)$charter) === '' ? ' charter-empty' : '' ?>" id="charter">
+  <div class="charter-head">
+    <h2 class="panel-title">📜 <?= e($nodeLevel) ?>宪章</h2>
+    <?php if (trim((string)$charter) !== ''): ?>
+      <span class="charter-meta muted tiny">
+        最后更新 <?= e(human_date((string)($group['charter_updated_at'] ?? ''))) ?>
+      </span>
+    <?php endif; ?>
+  </div>
+
+  <?php if (trim((string)$charter) === ''): ?>
+    <p class="hint">
+      <?php if ($nodeDepth === 0): ?>
+        这个库还没有宪章。宪章是给<strong>所有参与这个项目的 Agent 和人</strong>看的长期规则：
+        目标方向、写作口径、什么该收什么不该收、遇到分歧怎么判。Agent 每次读这个库之前会先读一遍宪章，
+        用来避免把任务跑偏。规范变了就直接改它——旧规则留在正文里只会让后面的判断越来越乱。
+      <?php else: ?>
+        这个<?= e($nodeLevel) ?>还没有自己的宪章。宪章是可选的：内容不多时不写也行，
+        上级的宪章已经对它生效。要补一条只适用于本<?= e($nodeLevel) ?>的约定时写在这里，
+        Agent 读到这里会把上级宪章和这一条一起读。
+      <?php endif; ?>
+      <?php if (!$canWrite): ?>你在这里没有写权限，可以请有权限的人来写。<?php endif; ?>
+    </p>
+  <?php else: ?>
+    <div class="charter-body prose"><?= nl2br(e((string)$charter)) ?></div>
+  <?php endif; ?>
+
+  <?php if ($canWrite): ?>
+    <details class="charter-edit"<?= trim((string)$charter) === '' ? ' open' : '' ?>>
+      <summary><?= trim((string)$charter) === '' ? '开始写宪章' : '修改宪章' ?></summary>
+      <form method="post" action="<?= e(u('g', ['slug' => $gSlug])) ?>" class="form">
+        <?= csrf_field() ?>
+        <input type="hidden" name="action" value="charter">
+        <label class="sr-only" for="charterText">宪章正文</label>
+        <textarea id="charterText" name="charter" rows="14" class="charter-textarea"
+                  placeholder="例：&#10;一、这个库服务于 XX 项目，目标是……&#10;二、业务数据一律归到「业务数据」组，工作记录归到「工作记录」组。&#10;三、写入前先检索，同义问题合并到已有条目，不要重复新建。&#10;四、旧规则失效时直接删掉，不要留在正文里当历史包袱。"><?= e((string)$charter) ?></textarea>
+        <div class="hint">
+          支持多行纯文本。留空保存 = 删除这个宪章。
+          修改会立刻对之后所有读取生效，已经写进条目的内容不会被追溯修改。
+        </div>
+        <div class="form-actions">
+          <button class="btn primary" type="submit">保存宪章</button>
+        </div>
+      </form>
+    </details>
+  <?php endif; ?>
+
+  <?php if ($charterInherited): ?>
+    <details class="charter-inherit">
+      <summary>继承自上级的宪章（<?= count($charterInherited) ?> 份，只读）</summary>
+      <?php foreach ($charterInherited as $ci): ?>
+        <div class="charter-inherit-item">
+          <div class="charter-inherit-head">
+            <strong><?= e((string)$ci['name']) ?></strong>
+            <span class="muted tiny"><?= e((string)$ci['level']) ?></span>
+          </div>
+          <div class="prose"><?= nl2br(e((string)$ci['charter'])) ?></div>
+        </div>
+      <?php endforeach; ?>
+    </details>
   <?php endif; ?>
 </section>
+
 
 <?php /*
   分组内搜索（2.8.1）。

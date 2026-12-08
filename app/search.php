@@ -6,18 +6,66 @@ declare(strict_types=1);
  * 只依赖 entry_grams 索引表，SQLite / MySQL 表现一致。
  */
 
-function search_entries(string $query, array $groupIds, string $kind = '', int $limit = 20, int $offset = 0): array
+/**
+ * 拼「这个范围能看哪些条目」的 WHERE 片段。
+ *
+ * 3.0.0 起，可见范围是两种东西的**并集**：
+ *   1. 落在授权节点子树里的条目         e.group_id IN (...)
+ *   2. 单独授权的条目（可能在范围外）    e.id IN (...)
+ *
+ * 为什么必须写成 OR 而不是先把白名单里的条目搬到节点集合里：
+ * 白名单里的条目可能挂在完全没授权的节点下（「授权 组1 + 组2 里的文档A」）。
+ * 把组2 加进节点集合就等于把组2 全部放开了，是权限放大。
+ *
+ * @param array $groupIds 已展开的节点 id 集合
+ * @param array $entryIds 条目白名单（可空）
+ * @return array{0:string,1:array} [where 片段（不含 AND 前缀）, 参数]
+ */
+function scope_where(array $groupIds, array $entryIds = []): array
+{
+    $groupIds = array_values(array_unique(array_filter(array_map('intval', $groupIds), static fn($g) => $g > 0)));
+    $entryIds = array_values(array_unique(array_filter(array_map('intval', $entryIds), static fn($g) => $g > 0)));
+
+    // 白名单先截断：一是防 SQL 过长，二是 2000 个 id 的 IN 在任何驱动上都不快，
+    // 而「单独勾 2000 条」这个场景本身就不存在（用户勾不了那么多）。
+    if (count($entryIds) > 500) {
+        $entryIds = array_slice($entryIds, 0, 500);
+    }
+
+    if (!$groupIds && !$entryIds) {
+        return ['1 = 0', []];   // 什么都不授权 = 什么都看不到，而不是「全放开」
+    }
+    if (!$entryIds) {
+        $ph = implode(',', array_fill(0, count($groupIds), '?'));
+        return ["e.group_id IN ($ph)", $groupIds];
+    }
+    if (!$groupIds) {
+        $ph = implode(',', array_fill(0, count($entryIds), '?'));
+        return ["e.id IN ($ph)", $entryIds];
+    }
+    $gph = implode(',', array_fill(0, count($groupIds), '?'));
+    $eph = implode(',', array_fill(0, count($entryIds), '?'));
+    return [
+        "(e.group_id IN ($gph) OR e.id IN ($eph))",
+        array_merge($groupIds, $entryIds),
+    ];
+}
+
+/**
+ * @param array $groupIds     授权节点（已展开子树）
+ * @param array $entryWhitelist 单独授权的条目 id；与 $groupIds 取并集
+ */
+function search_entries(string $query, array $groupIds, string $kind = '', int $limit = 20, int $offset = 0, array $entryWhitelist = []): array
 {
     $query = trim($query);
-    if ($query === '' || !$groupIds) {
+    if ($query === '' || (!$groupIds && !$entryWhitelist)) {
         return ['total' => 0, 'items' => []];
     }
 
-    $groupIds = array_values(array_unique(array_map('intval', $groupIds)));
-    $ph = implode(',', array_fill(0, count($groupIds), '?'));
+    [$scopeSql, $scopeParams] = scope_where($groupIds, $entryWhitelist);
 
-    $baseWhere = "e.status = 1 AND e.group_id IN ($ph)";
-    $params = $groupIds;
+    $baseWhere = "e.status = 1 AND $scopeSql";
+    $params = $scopeParams;
     if ($kind !== '') {
         $baseWhere .= ' AND e.kind = ?';
         $params[] = $kind;
@@ -116,17 +164,16 @@ function search_entries(string $query, array $groupIds, string $kind = '', int $
 }
 
 /** 最近更新（主页用） */
-function recent_entries(array $groupIds, int $limit = 8): array
+function recent_entries(array $groupIds, int $limit = 8, array $entryWhitelist = []): array
 {
-    if (!$groupIds) {
+    if (!$groupIds && !$entryWhitelist) {
         return [];
     }
-    $groupIds = array_map('intval', $groupIds);
-    $ph = implode(',', array_fill(0, count($groupIds), '?'));
+    [$scopeSql, $scopeParams] = scope_where($groupIds, $entryWhitelist);
     return all(
-        "SELECT * FROM " . tbl('entries') . " WHERE status = 1 AND group_id IN ($ph)
+        "SELECT * FROM " . tbl('entries') . " WHERE status = 1 AND $scopeSql
          ORDER BY updated_at DESC, id DESC LIMIT $limit",
-        $groupIds
+        $scopeParams
     );
 }
 
