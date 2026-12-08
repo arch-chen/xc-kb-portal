@@ -2,9 +2,9 @@
     "schema": 1,
     "repo": "arch-chen/xc-kb-portal",
     "branch": "main",
-    "generated_at": "2026-12-01T19:03:03+00:00",
-    "current_src": "2.8.2",
-    "latest": "2.8.2",
+    "generated_at": "2026-12-08T06:29:11+00:00",
+    "current_src": "3.0.0",
+    "latest": "3.0.0",
     "releases": [
         {
             "version": "1.1.0",
@@ -401,6 +401,15 @@
             "zip": "update-2.8.2.zip",
             "sha256": "1eb09b2403776076c3fc17cba1a68f55062c32b6e4e9253a0681703cc06f8180",
             "size": 665827
+        },
+        {
+            "version": "3.0.0",
+            "min_version": "2.8.2",
+            "released": "2026-12-08",
+            "notes": "3.0.0：三级知识树、项目宪章、节点与条目级授权、文档编辑工具条、独立表格与数据表。",
+            "zip": "update-3.0.0.zip",
+            "sha256": "73ba6050fa4cf0fbb1a3023599088c84c96b8f756e7218ba8f41f734eebd78a9",
+            "size": 706316
         }
     ]
 }
