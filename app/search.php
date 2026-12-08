@@ -171,7 +171,7 @@ function recent_entries(array $groupIds, int $limit = 8, array $entryWhitelist =
     }
     [$scopeSql, $scopeParams] = scope_where($groupIds, $entryWhitelist);
     return all(
-        "SELECT * FROM " . tbl('entries') . " WHERE status = 1 AND $scopeSql
+        "SELECT e.* FROM " . tbl('entries') . " e WHERE e.status = 1 AND $scopeSql
          ORDER BY updated_at DESC, id DESC LIMIT $limit",
         $scopeParams
     );

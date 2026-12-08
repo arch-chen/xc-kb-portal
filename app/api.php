@@ -294,7 +294,7 @@ function api_handle(): void
             json_out(['ok' => true, 'data' => [], 'meta' => ['total' => 0, 'limit' => $limit, 'offset' => $offset]]);
         }
         [$scopeSql, $p] = scope_where($scope, $scopeEntries);
-        $sql = 'SELECT * FROM ' . tbl('entries') . ' WHERE status = 1 AND ' . $scopeSql;
+        $sql = 'SELECT e.* FROM ' . tbl('entries') . ' e WHERE e.status = 1 AND ' . $scopeSql;
         if ($kind !== '') {
             $sql .= ' AND kind = ?';
             $p[] = $kind;
@@ -495,7 +495,7 @@ function api_handle(): void
             json_out(['ok' => true, 'data' => [], 'meta' => ['after' => $after, 'next_after' => $after, 'limit' => $limit, 'has_more' => false]]);
         }
         [$scopeSql, $p] = scope_where($scope, $scopeEntries);
-        $sql = 'SELECT * FROM ' . tbl('entries') . ' WHERE ' . $scopeSql . ' AND status = 1 AND id > ?';
+        $sql = 'SELECT e.* FROM ' . tbl('entries') . ' e WHERE ' . $scopeSql . ' AND e.status = 1 AND e.id > ?';
         $p[] = $after;
         if ($kind !== '') {
             $sql .= ' AND kind = ?';

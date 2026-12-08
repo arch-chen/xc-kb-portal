@@ -335,7 +335,7 @@ function mcp_call_tool(string $name, array $args, array $caps, array $user): voi
             mcp_tool_ok('这个 Key 没有可读范围。');
         }
         [$scopeSql, $p] = scope_where($scope, $scopeEntries);
-        $sql = 'SELECT * FROM ' . tbl('entries') . ' WHERE ' . $scopeSql;
+        $sql = 'SELECT e.* FROM ' . tbl('entries') . ' e WHERE ' . $scopeSql;
         if ($since !== '') {
             $sql .= ' AND updated_at > ?';
             $p[] = $since;
