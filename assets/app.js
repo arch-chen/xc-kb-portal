@@ -31,6 +31,36 @@
     });
   }
 
+  /* 条目批量选择 / 移动 */
+  (function entryBulk() {
+    var bars = document.querySelectorAll('[data-entry-bulk]');
+    for (var i = 0; i < bars.length; i++) {
+      (function (bar) {
+        var formId = bar.id;
+        var allBox = bar.querySelector('[data-entry-select-all]');
+        var count = bar.querySelector('[data-entry-count]');
+        var boxes = document.querySelectorAll('[data-entry-select][form="' + formId + '"]');
+        function update() {
+          var n = 0;
+          for (var j = 0; j < boxes.length; j++) if (boxes[j].checked) n++;
+          if (count) count.textContent = '已选择 ' + n + ' 条';
+          if (allBox) allBox.checked = boxes.length > 0 && n === boxes.length;
+        }
+        if (allBox) allBox.addEventListener('change', function () {
+          for (var j = 0; j < boxes.length; j++) boxes[j].checked = allBox.checked;
+          update();
+        });
+        for (var j = 0; j < boxes.length; j++) boxes[j].addEventListener('change', update);
+        bar.addEventListener('submit', function (ev) {
+          var n = 0; for (var j = 0; j < boxes.length; j++) if (boxes[j].checked) n++;
+          if (!n) { ev.preventDefault(); window.alert('请先选择要移动的内容'); return; }
+          if (!window.confirm('确定移动选中的 ' + n + ' 条内容吗？')) ev.preventDefault();
+        });
+        update();
+      })(bars[i]);
+    }
+  })();
+
   // 移动端菜单
   var menuBtn = document.getElementById('menuBtn');
   var sidebar = document.getElementById('sidebar');

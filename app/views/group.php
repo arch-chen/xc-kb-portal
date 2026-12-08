@@ -1,6 +1,6 @@
 <?php /** @var array $group @var array $rows @var array $pg @var string $kind @var string $q @var bool $canWrite @var bool $canManage @var string $ownerNick @var string $baseName @var bool $isAdmin
  *  @var array $files @var int $fileTotal @var int $fileHit @var int $entryTotal @var int $groupTotal @var int $maxMb @var string $exts
- *  @var array $crumbs @var int $nodeDepth @var array $kids @var string $charter @var array $charterInherited @var int $subtreeTotal
+ *  @var array $crumbs @var int $nodeDepth @var array $kids @var string $charter @var array $charterInherited @var int $subtreeTotal @var array $moveTargets
  */
 $isFileTab = ($kind === 'file');
 $gSlug = (string)$group['slug'];
@@ -378,18 +378,39 @@ $link = fn(array $extra = []) => u('g', array_merge(['slug' => $gSlug, 'kind' =>
       <div class="result-meta">找到 <?= (int)$pg['total'] ?> 条和「<?= e($q) ?>」相关的内容</div>
     <?php endif; ?>
 
+    <?php if ($moveTargets): ?>
+      <form method="post" action="<?= e(u('g', ['slug' => $gSlug])) ?>" class="entry-bulk-bar" id="entryBulkForm" data-entry-bulk novalidate>
+        <?= csrf_field() ?>
+        <input type="hidden" name="action" value="move_entries">
+        <input type="hidden" name="return_kind" value="<?= e($kind) ?>">
+        <input type="hidden" name="return_q" value="<?= e($q) ?>">
+        <input type="hidden" name="return_p" value="<?= (int)$pg['page'] ?>">
+        <label class="bulk-check"><input type="checkbox" data-entry-select-all> 全选</label>
+        <span class="bulk-count" data-entry-count>已选择 0 条</span>
+        <select name="target_group_id" required aria-label="移动目标">
+          <option value="">移动到…</option>
+          <?php foreach ($moveTargets as $mt): ?>
+            <option value="<?= (int)$mt['id'] ?>"><?= e(str_repeat('　', (int)($mt['depth'] ?? 0)) . (string)$mt['name']) ?></option>
+          <?php endforeach; ?>
+        </select>
+        <button class="btn sm primary" type="submit" data-entry-move>移动选中</button>
+      </form>
+    <?php endif; ?>
     <div class="list">
       <?php foreach ($rows as $r): ?>
-        <a class="list-row" href="<?= e(u($r['kind'] === 'doc' ? 'doc' : 'entry', ['id' => $r['id']])) ?>">
-          <span class="tag <?= e($r['kind']) ?>"><?= $r['kind'] === 'doc' ? '文档' : '问答' ?></span>
-          <span class="list-title">
-            <?= highlight(e($r['title'] ?: mb_substr((string)$r['question'], 0, 60, 'UTF-8')), $q) ?>
-            <?php if ($r['kind'] === 'qa' && $r['question'] !== '' && $r['title'] !== $r['question']): ?>
-              <em class="list-sub"><?= highlight(e(mb_substr((string)$r['question'], 0, 70, 'UTF-8')), $q) ?></em>
-            <?php endif; ?>
-          </span>
-          <span class="list-time"><?= e(human_date($r['updated_at'])) ?></span>
-        </a>
+        <div class="list-row entry-list-row">
+          <?php if ($moveTargets): ?><input class="entry-select" type="checkbox" name="entry_ids[]" value="<?= (int)$r['id'] ?>" form="entryBulkForm" data-entry-select><?php endif; ?>
+          <a class="entry-list-link" href="<?= e(u($r['kind'] === 'doc' ? 'doc' : 'entry', ['id' => $r['id']])) ?>">
+            <span class="tag <?= e($r['kind']) ?>"><?= $r['kind'] === 'doc' ? '文档' : (($r['kind'] === 'sheet') ? '表格' : (($r['kind'] === 'datatable') ? '数据表' : '问答')) ?></span>
+            <span class="list-title">
+              <?= highlight(e($r['title'] ?: mb_substr((string)$r['question'], 0, 60, 'UTF-8')), $q) ?>
+              <?php if ($r['kind'] === 'qa' && $r['question'] !== '' && $r['title'] !== $r['question']): ?>
+                <em class="list-sub"><?= highlight(e(mb_substr((string)$r['question'], 0, 70, 'UTF-8')), $q) ?></em>
+              <?php endif; ?>
+            </span>
+            <span class="list-time"><?= e(human_date($r['updated_at'])) ?></span>
+          </a>
+        </div>
       <?php endforeach; ?>
     </div>
 

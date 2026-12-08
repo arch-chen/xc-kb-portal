@@ -380,6 +380,12 @@ a.who:hover { color: var(--text); text-decoration: none; }
 
 /* 列表 */
 .list { display: flex; flex-direction: column; }
+.entry-bulk-bar { display:flex; align-items:center; gap:10px; flex-wrap:wrap; margin:12px 0; padding:10px 12px; border:1px solid var(--line); border-radius:10px; background:var(--panel); }
+.entry-bulk-bar select { min-width:180px; }
+.entry-select { flex:0 0 auto; margin:0 8px 0 0; }
+.entry-list-row { display:flex; align-items:center; }
+.entry-list-link { display:flex; align-items:center; gap:10px; flex:1; min-width:0; color:inherit; text-decoration:none; }
+.bulk-count { color:var(--muted); font-size:.9em; }
 .list-row {
   display: flex; align-items: center; gap: 10px; padding: 11px 4px;
   border-bottom: 1px solid var(--border); color: var(--text);
@@ -415,6 +421,11 @@ a.who:hover { color: var(--text); text-decoration: none; }
 
 .result-meta { color: var(--muted); font-size: 13px; margin-bottom: 8px; }
 .results { display: flex; flex-direction: column; gap: 2px; }
+.result { position:relative; }
+.result > .entry-select { position:absolute; left:0; top:12px; }
+.result > .result-top, .result > .result-title, .result > .result-q, .result > .result-snippet { margin-left:24px; }
+.result > .entry-select { width:17px; height:17px; }
+
 .result { padding: 16px 4px; border-bottom: 1px solid var(--border); }
 .result:last-child { border-bottom: none; }
 .result-top { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }

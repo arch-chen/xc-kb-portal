@@ -75,6 +75,59 @@ function soft_delete_entry(int $id): void
     q('DELETE FROM ' . tbl('doc_links') . ' WHERE entry_id = ? OR doc_id = ?', [$id, $id]);
 }
 
+/**
+ * 将多个条目移动到另一个库/组/列。
+ *
+ * 移动只改变 entries.group_id，不触碰正文、版本、关联、附件及表格数据。
+ * 源条目按当前用户逐条校验读取权限，目标节点必须具有写权限；这样即使
+ * 用户篡改 POST 的 entry_ids，也不能把不可见内容带出原分级。
+ * @return array{moved:int, skipped:int, ids:array<int>}
+ */
+function move_entries_to_group(array $entryIds, int $targetGroupId, int $userId): array
+{
+    $target = group_by_id($targetGroupId);
+    if (!$target || !can_write_group($userId, $targetGroupId)) {
+        throw new RuntimeException('目标分级不存在，或你没有写权限');
+    }
+    $ids = [];
+    foreach ($entryIds as $id) {
+        $id = (int)$id;
+        if ($id > 0) { $ids[$id] = true; }
+    }
+    $ids = array_keys($ids);
+    if (!$ids) {
+        return ['moved' => 0, 'skipped' => 0, 'ids' => []];
+    }
+    $valid = [];
+    foreach ($ids as $id) {
+        $entry = entry_by_id($id);
+        if (!$entry || (int)$entry['status'] !== 1) {
+            continue;
+        }
+        // 管理员/节点读权限均可移动；同一目标节点移动视为成功但不改动数据。
+        if (can_read_group($userId, (int)$entry['group_id'])) {
+            $valid[] = $id;
+        }
+    }
+    if (!$valid) {
+        return ['moved' => 0, 'skipped' => count($ids), 'ids' => []];
+    }
+    $pdo = db();
+    $started = false;
+    try {
+        if (!$pdo->inTransaction()) { $pdo->beginTransaction(); $started = true; }
+        $now = now_str();
+        $in = implode(',', array_fill(0, count($valid), '?'));
+        q('UPDATE ' . tbl('entries') . ' SET group_id = ?, updated_at = ? WHERE id IN (' . $in . ') AND status = 1',
+            array_merge([$targetGroupId, $now], $valid));
+        if ($started) { $pdo->commit(); }
+    } catch (Throwable $e) {
+        if ($started && $pdo->inTransaction()) { $pdo->rollBack(); }
+        throw $e;
+    }
+    return ['moved' => count($valid), 'skipped' => count($ids) - count($valid), 'ids' => $valid];
+}
+
 /** 保存文档的关联条目（保留 note） */
 function save_doc_links(int $docId, array $entryIds): void
 {

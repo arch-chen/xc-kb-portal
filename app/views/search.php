@@ -1,5 +1,5 @@
 <?php
-/** @var string $q @var string $kind @var string $gKey @var string $scopeName @var array $res @var array $groups @var array $pg */
+/** @var string $q @var string $kind @var string $gKey @var string $scopeName @var array $res @var array $groups @var array $pg @var array $moveTargets */
 $gmap = [];
 foreach ($groups as $g) {
     $gmap[(int)$g['id']] = $g;
@@ -36,11 +36,23 @@ $baseParams = ['r' => 'search', 'q' => $q, 'g' => $gKey, 'kind' => $kind];
 <?php else: ?>
   <div class="result-meta">找到 <?= (int)$res['total'] ?> 条结果<?= $scopeName !== '' ? '（限 ' . e($scopeName) . '）' : '' ?></div>
 
+  <?php if ($moveTargets): ?>
+    <form method="post" action="<?= e(u('search')) ?>" class="entry-bulk-bar" id="searchBulkForm" data-entry-bulk>
+      <?= csrf_field() ?>
+      <input type="hidden" name="action" value="move_entries">
+      <input type="hidden" name="return_q" value="<?= e($q) ?>"><input type="hidden" name="return_g" value="<?= e($gKey) ?>">
+      <input type="hidden" name="return_kind" value="<?= e($kind) ?>"><input type="hidden" name="return_p" value="<?= (int)$pg['page'] ?>">
+      <label class="bulk-check"><input type="checkbox" data-entry-select-all> 全选</label><span class="bulk-count" data-entry-count>已选择 0 条</span>
+      <select name="target_group_id" required aria-label="移动目标"><option value="">移动到…</option><?php foreach ($moveTargets as $mt): ?><option value="<?= (int)$mt['id'] ?>"><?= e(str_repeat('　', (int)($mt['depth'] ?? 0)) . (string)$mt['name']) ?></option><?php endforeach; ?></select>
+      <button class="btn sm primary" type="submit" data-entry-move>移动选中</button>
+    </form>
+  <?php endif; ?>
   <div class="results">
     <?php foreach ($res['items'] as $it): $r = $it['entry']; $g = $gmap[(int)$r['group_id']] ?? null; ?>
       <article class="result">
+        <?php if ($moveTargets): ?><input class="entry-select" type="checkbox" name="entry_ids[]" value="<?= (int)$r['id'] ?>" form="searchBulkForm" data-entry-select><?php endif; ?>
         <div class="result-top">
-          <span class="tag <?= e($r['kind']) ?>"><?= $r['kind'] === 'doc' ? '文档' : '问答' ?></span>
+          <span class="tag <?= e($r['kind']) ?>"><?= $r['kind'] === 'doc' ? '文档' : (($r['kind'] === 'sheet') ? '表格' : (($r['kind'] === 'datatable') ? '数据表' : '问答')) ?></span>
           <?php if ($g): ?>
             <a class="tag ghost" href="<?= e(u('g', ['slug' => $g['slug']])) ?>"><?= e($g['name']) ?></a>
           <?php endif; ?>

@@ -473,6 +473,17 @@ function ctrl_home(): void
 function ctrl_search(): void
 {
     $u = require_login();
+    if (is_post() && post('action') === 'move_entries') {
+        csrf_check();
+        try {
+            $r = move_entries_to_group((array)($_POST['entry_ids'] ?? []), (int)post('target_group_id'), (int)$u['id']);
+            flash($r['moved'] > 0 ? '已移动 ' . $r['moved'] . ' 条内容' . ($r['skipped'] ? '，跳过 ' . $r['skipped'] . ' 条' : '') : '没有可移动的内容', $r['moved'] > 0 ? 'ok' : 'err');
+            if ($r['moved'] > 0) { audit('move_entries', 'to=' . (int)post('target_group_id') . ' count=' . $r['moved']); }
+        } catch (Throwable $e) {
+            flash('移动失败：' . $e->getMessage(), 'err');
+        }
+        redirect(u('search', ['q' => (string)post('return_q'), 'g' => (string)post('return_g'), 'kind' => (string)post('return_kind'), 'p' => (string)post('return_p')]));
+    }
     $q = get_q('q');
     $kind = in_array(get_q('kind'), ['qa', 'doc', 'sheet', 'datatable'], true) ? get_q('kind') : '';
     $gKey = get_q('g');
@@ -504,6 +515,7 @@ function ctrl_search(): void
         'title' => $q === '' ? '搜索' : $q,
         'q' => $q, 'kind' => $kind, 'groups' => $groups, 'scopeName' => $scopeName,
         'gKey' => $gKey, 'res' => $res, 'pg' => $pg,
+        'moveTargets' => array_values(array_filter($groups, static fn($tg) => can_write_group((int)$u['id'], (int)$tg['id']))),
     ]);
 }
 
@@ -540,6 +552,24 @@ function ctrl_group(): void
      */
     $canWrite = can_write_group((int)$u['id'], (int)$g['id']);
     $gNodeId = (int)$g['id'];
+
+    // 条目批量移动：必须在通吃式分组设置 POST 之前精确分流。
+    if (is_post() && post('action') === 'move_entries') {
+        csrf_check();
+        $targetId = (int)post('target_group_id');
+        try {
+            $r = move_entries_to_group((array)($_POST['entry_ids'] ?? []), $targetId, (int)$u['id']);
+            if ($r['moved'] > 0) {
+                audit('move_entries', 'from=' . $g['id'] . ' to=' . $targetId . ' count=' . $r['moved']);
+                flash('已移动 ' . $r['moved'] . ' 条内容' . ($r['skipped'] ? '，跳过 ' . $r['skipped'] . ' 条' : ''));
+            } else {
+                flash('没有可移动的内容，请检查选择和权限', 'err');
+            }
+        } catch (Throwable $e) {
+            flash('移动失败：' . $e->getMessage(), 'err');
+        }
+        redirect(u('g', ['slug' => $g['slug'], 'kind' => (string)post('return_kind'), 'q' => (string)post('return_q'), 'p' => (string)post('return_p')]));
+    }
 
     /**
      * 宪章保存（3.0.0）。
@@ -787,6 +817,13 @@ function ctrl_group(): void
         static fn($c) => (int)$c['id'] !== (int)$g['id']
     ));
 
+    $moveTargets = [];
+    foreach (visible_groups((int)$u['id']) as $tg) {
+        $tid = (int)$tg['id'];
+        if (can_write_group((int)$u['id'], $tid)) {
+            $moveTargets[] = $tg;
+        }
+    }
     view('group', [
         'title' => $g['name'], 'group' => $g, 'rows' => $rows, 'pg' => $pg, 'kind' => $kind,
         'q' => $q,
@@ -804,6 +841,7 @@ function ctrl_group(): void
         'charter' => tree_charter((int)$g['id']),
         'charterInherited' => $charterInherited,
         'subtreeTotal' => tree_entry_count((int)$g['id'], true),
+        'moveTargets' => $moveTargets,
     ]);
 }
 
