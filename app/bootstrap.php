@@ -16,6 +16,10 @@ require BASE_PATH . '/app/db.php';
 require BASE_PATH . '/app/text.php';
 require BASE_PATH . '/app/entries.php';
 require BASE_PATH . '/app/sheets.php';
+// 向量语义检索（3.1.0）：search.php 与 entries.php 都会调用，加载顺序要在它们之前
+// （函数体里的调用是运行时解析，位置本可放在 search.php 后；放在这里是为了
+//  upgrade/install 路径也一定加载得到，避免「保存条目时调 reindex_entry 找不到 vec」）
+require BASE_PATH . '/app/vector.php';
 require BASE_PATH . '/app/secret.php';
 require BASE_PATH . '/app/smtp.php';
 require BASE_PATH . '/app/resend.php';

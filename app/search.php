@@ -73,6 +73,7 @@ function search_entries(string $query, array $groupIds, string $kind = '', int $
 
     $grams = text_grams($query);
     $hits = [];
+    $sem = [];
 
     if ($grams) {
         // 单次最多 120 个检索单元，够用且避免 SQL 过长
@@ -116,13 +117,48 @@ function search_entries(string $query, array $groupIds, string $kind = '', int $
         }
     }
 
-    if (!$hits) {
+    // 3.1.0 向量语义召回：开关开启且索引可用时，与关键词结果混合排序；
+    // 任何失败（接口超时 / 未建索引 / 未启用）都静默跳过，关键词结果原样返回。
+    if (function_exists('vec_enabled') && vec_enabled() && vec_ready()) {
+        try {
+            $sem = vec_query_rank($query, $scopeSql, $scopeParams, $kind, 50);
+        } catch (Throwable $e) {
+            $sem = [];
+        }
+    }
+
+    if (!$hits && !$sem) {
         return ['total' => 0, 'items' => []];
     }
 
     arsort($hits);
-    $total = count($hits);
-    $slice = array_slice($hits, $offset, $limit, true);
+    $maxH = $hits ? (int)max($hits) : 1;
+    if ($maxH <= 0) {
+        $maxH = 1;
+    }
+    $w = function_exists('vec_weight') ? vec_weight() : 0.5;
+    $ms = function_exists('vec_min_score') ? vec_min_score() : 0.35;
+    $useVec = (bool)$sem;
+
+    // 候选 = 关键词命中 ∪ 语义命中
+    $allIds = array_unique(array_merge(array_keys($hits), array_keys($sem)));
+    $fused = [];
+    foreach ($allIds as $id) {
+        $id = (int)$id;
+        $kv = (float)(($hits[$id] ?? 0) / $maxH);             // 0..1
+        $sv = 0.0;
+        if ($useVec && array_key_exists($id, $sem)) {
+            // 余弦分不低于阈值才映射到 0..1；低于阈值的只当没召回
+            $cos = (float)$sem[$id];
+            $den = 1.0 - $ms;
+            $sv = $cos >= $ms ? ($den > 0.01 ? ($cos - $ms) / $den : 1.0) : 0.0;
+            $sv = max(0.0, min(1.0, $sv));
+        }
+        $fused[$id] = $useVec ? ($kv * (1.0 - $w) + $sv * $w) : $kv;
+    }
+    arsort($fused);
+    $total = count($fused);
+    $slice = array_slice($fused, $offset, $limit, true);
 
     $ids = array_keys($slice);
     if (!$ids) {
@@ -138,27 +174,40 @@ function search_entries(string $query, array $groupIds, string $kind = '', int $
 
     $qLower = mb_strtolower($query, 'UTF-8');
     $items = [];
+    $order = array_flip(array_map('intval', $ids));
     foreach ($ids as $id) {
-        $r = $byId[$id] ?? null;
+        $r = $byId[(int)$id] ?? null;
         if (!$r) {
             continue;
         }
-        $score = ($slice[$id] ?? 1) * 10;
+        $score = (float)($fused[(int)$id] ?? 0.0);
+        if (!$useVec) {
+            // 纯关键词模式：沿用旧版 ×10 的分数尺度，字段命中加权保持原样
+            $score = $score * 10.0;
+        }
         $q = mb_strtolower((string)$r['question'], 'UTF-8');
         $t = mb_strtolower((string)$r['title'], 'UTF-8');
         $b = mb_strtolower((string)$r['body'], 'UTF-8');
         if ($q !== '' && mb_strpos($q, $qLower, 0, 'UTF-8') !== false) {
-            $score += 30;
+            $score += $useVec ? 0.02 : 30.0;
         }
         if ($t !== '' && mb_strpos($t, $qLower, 0, 'UTF-8') !== false) {
-            $score += 20;
+            $score += $useVec ? 0.015 : 20.0;
         }
         if ($b !== '' && mb_strpos($b, $qLower, 0, 'UTF-8') !== false) {
-            $score += 8;
+            $score += $useVec ? 0.005 : 8.0;
         }
-        $items[] = ['entry' => $r, 'score' => $score];
+        $items[] = ['entry' => $r, 'score' => $score, '_ord' => $order[(int)$id] ?? 9999];
     }
-    usort($items, fn($a, $b) => $b['score'] <=> $a['score']);
+    usort($items, static function (array $a, array $b): int {
+        $d = $b['score'] <=> $a['score'];
+        return $d !== 0 ? $d : ($a['_ord'] <=> $b['_ord']);
+    });
+    // 排序用的内部字段不对外暴露（调用方只认 entry/score）
+    foreach ($items as &$it) {
+        unset($it['_ord']);
+    }
+    unset($it);
 
     return ['total' => $total, 'items' => $items];
 }

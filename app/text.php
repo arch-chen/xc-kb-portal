@@ -109,6 +109,15 @@ function reindex_entry(int $entryId, string $title, string $question, string $bo
         }
         throw $e;
     }
+    // 3.1.0 向量语义索引：保存后顺手生成（开关未开 / 未配置 / 接口失败都静默跳过，
+    // 绝不能因为向量接口挂了导致条目保存失败；缺的向量由后台「重建索引」补）
+    if (function_exists('vec_index_entry') && function_exists('vec_enabled') && vec_enabled()) {
+        try {
+            vec_index_entry($entryId, mb_substr($title . ' ' . $question . ' ' . $body, 0, vec_chars(), 'UTF-8'));
+        } catch (Throwable $e) {
+            // 静默
+        }
+    }
 }
 
 function e(?string $s): string

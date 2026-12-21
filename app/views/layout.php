@@ -249,5 +249,8 @@ if ($curSlug !== '') {
 <?php if (($route ?? '') === 'admin_syskeys'): ?>
 <script src="<?= e(asset('syskey.js')) ?>?v=<?= e(asset_ver('syskey.js')) ?>"></script>
 <?php endif; ?>
+<?php if (($route ?? '') === 'admin_vector'): ?>
+<script src="<?= e(asset('vector.js')) ?>?v=<?= e(asset_ver('vector.js')) ?>"></script>
+<?php endif; ?>
 </body>
 </html>

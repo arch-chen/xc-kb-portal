@@ -43,6 +43,7 @@ function nav_sub_tabs(string $route): array
             ['admin_perm',     '授权',      u('admin_perm')],
             ['admin_content',  '内容',      u('admin_content')],
             ['admin_import',   '导入',      u('admin_import')],
+            ['admin_vector',   '向量检索',  u('admin_vector')],
             ['admin_keys',     'API Key',   u('admin_keys')],
             ['admin_syskeys',  '系统 Key',  u('admin_syskeys')],
             ['admin_files',    '文件存储',  u('admin_files')],

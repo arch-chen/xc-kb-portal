@@ -134,6 +134,13 @@ if (!$alreadyInstalled && $_SERVER['REQUEST_METHOD'] === 'POST') {
                 setting_set('mail_no_verify', '0');
                 setting_set('installed_at', now_str());
                 setting_set('installed_version', APP_VERSION);
+                // 3.1.0 向量检索：新装默认关闭（需后台填向量接口后启用）
+                setting_set('vec_enabled', '0');
+                setting_set('vec_mode', 'auto');
+                setting_set('vec_timeout', '30');
+                setting_set('vec_weight', '0.5');
+                setting_set('vec_min_score', '0.35');
+                setting_set('vec_chars', '2000');
 
                 // 全新安装建的已经是最新结构，把历史迁移标记为「已执行」。
                 // 不标记的话，以后在后台传更新包会把 1.1.2 那种 ALTER TABLE 重跑一遍。

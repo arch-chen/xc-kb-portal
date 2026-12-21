@@ -73,6 +73,13 @@ function soft_delete_entry(int $id): void
     update_row('entries', $id, ['status' => 0, 'updated_at' => now_str()]);
     q('DELETE FROM ' . tbl('entry_grams') . ' WHERE entry_id = ?', [$id]);
     q('DELETE FROM ' . tbl('doc_links') . ' WHERE entry_id = ? OR doc_id = ?', [$id, $id]);
+    // 3.1.0 向量索引同步清理（逻辑删除的条目不能再被语义检索命中）
+    if (function_exists('vec_delete')) {
+        try {
+            vec_delete($id);
+        } catch (Throwable $e) {
+        }
+    }
 }
 
 /**

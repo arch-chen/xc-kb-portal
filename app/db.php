@@ -444,6 +444,17 @@ function schema_install(bool $fresh = false): void
         gram {$VC(8)} NOT NULL
     )$ENG";
 
+    // 3.1.0 向量语义检索：条目向量（float32 小端二进制），见 app/vector.php
+    $tables['entry_vectors'] = "CREATE TABLE IF NOT EXISTS {T}entry_vectors (
+        id $PK,
+        entry_id $INT NOT NULL,
+        dim $INT NOT NULL DEFAULT 0,
+        vec " . ($my ? 'LONGBLOB' : 'BLOB') . " NOT NULL,
+        model {$VC(120)} NOT NULL DEFAULT '',
+        created_at $DT NULL,
+        updated_at $DT NULL
+    )$ENG";
+
     $tables['settings'] = "CREATE TABLE IF NOT EXISTS {T}settings (
         k {$VC(64)} NOT NULL PRIMARY KEY,
         v $TEXT NULL
@@ -757,7 +768,7 @@ function schema_install(bool $fresh = false): void
     )$ENG";
 
     if ($fresh) {
-        $order = ['ai_agent_msgs', 'ai_agent_runs', 'pay_events', 'ai_tasks', 'ai_orders', 'redeem_logs', 'redeem_codes', 'ai_calls', 'credit_logs', 'credit_wallets', 'user_plans', 'ai_plans', 'ai_models', 'storage_jobs', 'attachment_replicas', 'attachments', 'storage_providers', 'mail_log', 'email_codes', 'audit_log', 'throttle', 'entry_versions', 'data_table_records', 'data_table_fields', 'entry_sheets', 'entry_grams', 'doc_links', 'entry_videos', 'system_keys', 'api_key_entries', 'api_key_groups', 'api_keys', 'entries', 'group_user', 'groups', 'settings', 'users'];
+        $order = ['ai_agent_msgs', 'ai_agent_runs', 'pay_events', 'ai_tasks', 'ai_orders', 'redeem_logs', 'redeem_codes', 'ai_calls', 'credit_logs', 'credit_wallets', 'user_plans', 'ai_plans', 'ai_models', 'storage_jobs', 'attachment_replicas', 'attachments', 'storage_providers', 'mail_log', 'email_codes', 'audit_log', 'throttle', 'entry_versions', 'data_table_records', 'data_table_fields', 'entry_sheets', 'entry_grams', 'entry_vectors', 'doc_links', 'entry_videos', 'system_keys', 'api_key_entries', 'api_key_groups', 'api_keys', 'entries', 'group_user', 'groups', 'settings', 'users'];
         foreach ($order as $t) {
             $pdo->exec('DROP TABLE IF EXISTS ' . tbl($t));
         }
@@ -811,6 +822,8 @@ function schema_install(bool $fresh = false): void
         'CREATE INDEX IF NOT EXISTS {T}idx_redeem_logs_user ON {T}redeem_logs (user_id)',
         'CREATE INDEX IF NOT EXISTS {T}idx_agent_runs_user ON {T}ai_agent_runs (user_id, updated_at)',
         'CREATE INDEX IF NOT EXISTS {T}idx_agent_msgs_run ON {T}ai_agent_msgs (run_id, seq)',
+        'CREATE UNIQUE INDEX IF NOT EXISTS {T}idx_vec_entry ON {T}entry_vectors (entry_id)',
+        'CREATE INDEX IF NOT EXISTS {T}idx_vec_model ON {T}entry_vectors (model)',
     ];
     foreach ($idx as $sql) {
         try {

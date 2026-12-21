@@ -2420,6 +2420,185 @@ function ctrl_admin_system(): void
     ]);
 }
 
+/* ---------------- 向量语义检索（3.1.0） ---------------- */
+
+/**
+ * 后台「向量检索」页：配置区（接口地址 / 模型 / 密钥 / 权重）+ 状态面板 + 重建索引。
+ *
+ * 表单保存走普通 POST（和邮件设置同款），重建索引的进度条走 AJAX
+ * （ctrl_admin_vector_ajax，一次一批 20 条，前端串行调用直到 has_more=false）。
+ */
+function ctrl_admin_vector(): void
+{
+    require_admin();
+    header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
+    header('Pragma: no-cache');
+
+    $msg = '';
+    $err = '';
+    if (is_post()) {
+        csrf_check();
+        $act = post('action');
+        if ($act === 'save') {
+            $base = trim(post('vec_base_url'));
+            $model = trim(post('vec_model'));
+            $mode = in_array(post('vec_mode'), ['auto', 'openai', 'ollama'], true) ? post('vec_mode') : 'auto';
+            $timeout = max(5, min(120, (int)post('vec_timeout', '30')));
+            $dims = trim(post('vec_dims'));
+            $weight = (float)post('vec_weight', '0.5');
+            $weight = max(0.0, min(1.0, $weight));
+            $minScore = (float)post('vec_min_score', '0.35');
+            $minScore = max(-1.0, min(1.0, $minScore));
+            $chars = max(300, min(8000, (int)post('vec_chars', '2000')));
+
+            if ($base !== '' && !preg_match('#^https?://[^\s]+$#i', $base)) {
+                $base = 'https://' . $base;
+            }
+            if ($base !== '' && !preg_match('#^https?://[^\s]+$#i', $base)) {
+                $err = '向量接口地址格式不对，应为 https://域名/路径';
+            } elseif ($model !== '' && mb_strlen($model) > 120) {
+                $err = '模型名太长了（最多 120 字符）';
+            } else {
+                $oldModel = (string)setting_get('vec_model', '');
+                $key = trim((string)($_POST['vec_api_key'] ?? ''));
+                if ($key !== '') {
+                    // 容忍整行 Authorization: Bearer sk-… 粘进来
+                    $key = preg_replace('/^\s*Authorization\s*:\s*/i', '', $key) ?? $key;
+                    $key = preg_replace('/^\s*Bearer\s+/i', '', $key) ?? $key;
+                    $key = trim($key, " \t\n\r\0\x0B\"'");
+                    $enc = secret_encrypt($key);
+                    if ($enc === '') {
+                        $err = '密钥加密失败（服务器可能没启用 openssl 扩展）';
+                    } else {
+                        setting_set('vec_api_key', $enc);
+                    }
+                } elseif (post('vec_api_key_clear') === '1') {
+                    setting_set('vec_api_key', '');
+                }
+                if ($err === '') {
+                    setting_set('vec_base_url', mb_substr($base, 0, 300));
+                    setting_set('vec_model', mb_substr($model, 0, 120));
+                    setting_set('vec_mode', $mode);
+                    setting_set('vec_timeout', (string)$timeout);
+                    setting_set('vec_dims', mb_substr($dims, 0, 10));
+                    setting_set('vec_weight', (string)$weight);
+                    setting_set('vec_min_score', (string)$minScore);
+                    setting_set('vec_chars', (string)$chars);
+                    setting_set('vec_enabled', post('vec_enabled') === '1' ? '1' : '0');
+                    // 模型名变了：旧向量与新查询不可比（余弦没有意义）→ 自动作废旧索引，
+                    // 提示重建。不自动删数据，等管理员点「重建」时再整体替换。
+                    $stale = $oldModel !== '' && $oldModel !== $model;
+                    if ($stale) {
+                        setting_set('vec_stale', '1');
+                    }
+                    vec_cfg(true);
+                    audit('update_vector_settings', 'enabled=' . setting_get('vec_enabled') . ' model=' . $model
+                        . ' base=' . preg_replace('#^(https?://)[^/]+#i', '$1…', $base) . ($stale ? ' stale=1' : ''));
+                    flash('向量检索设置已保存' . ($stale ? '：模型已变更，现有向量索引作废，请点「重建向量索引」' : ''));
+                    redirect(u('admin_vector'));
+                }
+            }
+        }
+        if ($act === 'clear') {
+            $n = vec_clear_all();
+            setting_set('vec_stale', '1');
+            vec_cfg(true);
+            audit('vector_clear_index', 'cleared=' . $n);
+            flash($n > 0 ? '已清空 ' . $n . ' 条向量索引，需要重新建索引' : '索引本来就是空的');
+            redirect(u('admin_vector'));
+        }
+        if ($act === 'rebuild_sync') {
+            // 同步重建一小批（页面无 JS 的兜底；大库请用 AJAX 按钮）
+            $r = vec_rebuild_batch(0, 20, post('vec_reset') === '1');
+            if ($r['errors'] > 0) {
+                vec_note_error($r['first_error']);
+                flash('重建中断：' . $r['first_error'], 'err');
+            } else {
+                vec_note_ok();
+                flash('已处理 ' . $r['done'] . ' 条（总计 ' . $r['total'] . ' 条）' . ($r['has_more'] ? '，本轮只处理前 20 条，请点页面上的「重建向量索引」连续补齐' : '，索引已就绪'));
+            }
+            redirect(u('admin_vector'));
+        }
+    }
+
+    // 记录里带没带旧 key 的掩码（页面只显示掩码，不显示明文）
+    $st = vec_status();
+    $reset = setting_get('vec_last_ok_at', '') === '';
+    view('admin_vector', [
+        'title' => '向量检索',
+        'st' => $st,
+        'msg' => $msg,
+        'err' => $err,
+    ]);
+}
+
+/**
+ * 向量索引的 AJAX 端点：重建 / 测试连接 / 状态。
+ * 与 admin_syskey_reveal 同款鉴权：require_admin() + csrf_check()（POST）。
+ */
+function ctrl_admin_vector_ajax(): void
+{
+    header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
+    header('Pragma: no-cache');
+    require_admin();
+    if (!is_post()) {
+        json_out(['ok' => false, 'error' => ['code' => 'method', 'message' => '只接受 POST']], 405);
+    }
+    csrf_check();
+    $act = post('action');
+
+    if ($act === 'status') {
+        json_out(['ok' => true, 'data' => vec_status()]);
+    }
+
+    if ($act === 'ping') {
+        $vec = vec_embed('向量检索连接测试：知识库', $err);
+        if ($vec === null) {
+            vec_note_error((string)$err);
+            json_out(['ok' => false, 'error' => ['code' => 'embed_failed', 'message' => (string)$err]], 200);
+        }
+        vec_note_ok();
+        setting_set('vec_dims', (string)count($vec));
+        json_out(['ok' => true, 'data' => [
+            'dim' => count($vec),
+            'sample' => array_slice($vec, 0, 6),
+            'message' => '向量接口可用，返回维度 ' . count($vec),
+        ]]);
+    }
+
+    if ($act === 'rebuild') {
+        $after = (int)post('after', '0');
+        $limit = max(1, min(100, (int)post('limit', '20')));
+        $reset = post('reset') === '1';
+        $r = vec_rebuild_batch($after, $limit, $reset);
+        if ($r['errors'] > 0) {
+            vec_note_error($r['first_error']);
+        } elseif ($r['done'] > 0) {
+            vec_note_ok();
+        }
+        if ($r['done'] > 0 || $r['has_more']) {
+            setting_set('vec_indexed_at', now_str());
+        }
+        // 指纹落盘与 stale 解除由 vec_rebuild_batch() 在「全部完成且无错」时统一做
+        $st = vec_status();
+        json_out(['ok' => true, 'data' => array_merge($r, [
+            'indexed' => $st['indexed'],
+            'total' => $st['total'],
+            'ready' => $st['ready'],
+        ]), 'error' => $r['errors'] > 0 ? ['code' => 'embed_failed', 'message' => $r['first_error']] : null]);
+    }
+
+    if ($act === 'clear') {
+        $n = vec_clear_all();
+        setting_set('vec_stale', '1'); // 索引被清空，标过期；重建完成后自动解除
+        vec_cfg(true);
+        audit('vector_clear_index', 'cleared=' . $n);
+        json_out(['ok' => true, 'data' => ['cleared' => $n, 'status' => vec_status()]]);
+    }
+
+    json_out(['ok' => false, 'error' => ['code' => 'bad_action', 'message' => '未知操作']], 400);
+}
+
 /* ---------------- 登录 / 注册外观（2.6.0） ---------------- */
 
 function ctrl_admin_auth(): void

@@ -597,6 +597,25 @@ curl --noproxy '*' -X POST -H "Authorization: Bearer kbsys_xxx" \
 优点：SQLite / MySQL 行为一致，不依赖任何外部服务，中文片段（两个字）也能搜到。
 代价：数据量到十万级时 `entry_grams` 会很大，到时候建议加 `gram` 的分区或换 Meilisearch。
 
+### 7.0 向量语义检索（3.1.0 新增）
+
+在二字组关键词之上叠加**语义召回**，解决「换个说法就搜不到」：搜「头程报价」能召回正文里写的是「头程运输怎么计费」的条目。
+
+- **存储**：向量存在同库 `entry_vectors` 表（`entry_id` 唯一、`dim`、`vec` 是 float32 小端二进制、`model` 列），
+  SQLite / MySQL 同一个建表语句；不依赖任何向量库服务或扩展，升级只多一张表。
+- **打分**：PHP 里算余弦相似度（`vec_rank()`），只对 `scope_where()` 权限范围内的候选打分——不会因为开了向量就绕开分组/条目白名单。
+- **融合**：`最终分 = 关键词分×(1-权重) + 语义分×权重`；语义分低于最低相似度不进候选；关键词 0 命中时语义仍可召回。
+- **接口**：后台「管理后台 → 向量检索」配置。兼容 OpenAI 式 `POST {base}/embeddings` 与 Ollama 原生 `POST {base}/api/embeddings`；
+  API Key 用 `secret_encrypt` 加密存 settings（输入时自动去掉 `Authorization: Bearer` 前缀）。
+- **降级铁律**：默认关闭（`vec_enabled=0`）；未启用 / 索引没建完 / 接口超时或报错 / 换了模型或接口地址 → **静默退回纯关键词**，
+  不抛错、不 0 结果。模型或地址变了会自动把旧索引标 `stale`（旧向量与新查询不可比），重建完成后才恢复语义。
+- **同步**：条目保存/更新自动生成向量；删除或分组迁移（移走）同步清向量；批量重建分批串行（`vec_rebuild_batch`），
+  中途失败不落新指纹，避免新旧两套向量混着打分。
+
+相关表：`entry_vectors`（迁移 `3.1.0`）；配置项：`vec_enabled / vec_base_url / vec_model / vec_api_key / vec_mode / vec_timeout /
+vec_dims / vec_weight / vec_min_score / vec_chars`，内部状态 `vec_stale / vec_index_fp / vec_last_*`。
+实现集中在 `app/vector.php`。
+
 ### 7A. 两个独立入口，别搞混（2.8.1）
 
 站点上有**两个**搜索框，作用域不一样，故意做成两套：

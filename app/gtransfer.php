@@ -212,6 +212,12 @@ function group_transfer(int $srcId, string $mode, int $ownerId, string $newName,
         //    API Key、成员关系、外部脚本引用着。把组删掉会让那些引用指向空气，
         //    而「组还在、但是空的」是每个人都能看懂的状态。
         if ($mode === 'move') {
+            if (function_exists('vec_table_exists') && vec_table_exists()) {
+                try {
+                    q('DELETE FROM ' . tbl('entry_vectors') . ' WHERE entry_id IN (SELECT id FROM ' . tbl('entries') . ' WHERE group_id = ?)', [$srcId]);
+                } catch (Throwable $e) {
+                }
+            }
             q('DELETE FROM ' . tbl('entry_grams') . ' WHERE entry_id IN (SELECT id FROM ' . tbl('entries') . ' WHERE group_id = ?)', [$srcId]);
             q('DELETE FROM ' . tbl('entry_versions') . ' WHERE entry_id IN (SELECT id FROM ' . tbl('entries') . ' WHERE group_id = ?)', [$srcId]);
             q('DELETE FROM ' . tbl('doc_links') . ' WHERE doc_id IN (SELECT id FROM ' . tbl('entries') . ' WHERE group_id = ?)', [$srcId]);
