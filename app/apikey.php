@@ -49,23 +49,44 @@ function key_bindings(array $key): array
             // 节点列为 NULL → 老数据，退回全局开关
             $read = $nr === null ? (bool)(int)$key['can_read'] : (bool)(int)$nr;
             $write = $nw === null ? (bool)(int)$key['can_write'] : (bool)(int)$nw;
-            if ($write) {
-                $read = true; // 能写必然能读
-            }
+            // 不在这里做「能写补读」：3.0.0 界面勾选的节点在签发时已把 node_read
+            // 补成 1；老数据里的只写 Key（node_read=0 / can_read=0）必须保持
+            // 「能写不能读」，否则界面与判定会把只写 Key 显示/算成可读。
             $out[$g] = ['read' => $read, 'write' => $write, 'explicit' => true];
         }
     }
 
     // 连接表为空 → 退回 api_keys.group_id（迁移没跑成功的老站）
     if (!$out) {
-        $g = (int)($key['group_id'] ?? 0);
-        if ($g > 0) {
-            $write = (bool)(int)$key['can_write'];
-            $out[$g] = [
-                'read'     => (bool)(int)$key['can_read'] || $write,
-                'write'    => $write,
-                'explicit' => false,
-            ];
+        /*
+         * 但「只绑一条内容的 Key」（3.0.0 api_key_entries）本来就不写
+         * api_key_groups，连接表天然为空；它的 api_keys.group_id 只是占位
+         * （条目所在分组，见 issue_api_key()）。如果这里也兜底，这把只该
+         * 读一条的 Key 会凭占位分组拿到整个分组的读权限——越权。
+         * 判据：有 api_key_entries 行 = 3.0.0 新形状，不兜底；
+         * 没这张表（迁移没跑的老站）或没行 = 老 Key，照旧兜底。
+         */
+        $hasEntryWhitelist = false;
+        if ($kid > 0) {
+            try {
+                $hasEntryWhitelist = one(
+                    'SELECT id FROM ' . tbl('api_key_entries') . ' WHERE key_id = ? LIMIT 1',
+                    [$kid]
+                ) !== null;
+            } catch (Throwable $e) {
+                $hasEntryWhitelist = false;
+            }
+        }
+        if (!$hasEntryWhitelist) {
+            $g = (int)($key['group_id'] ?? 0);
+            if ($g > 0) {
+                $write = (bool)(int)$key['can_write'];
+                $out[$g] = [
+                    'read'     => (bool)(int)$key['can_read'] || $write,
+                    'write'    => $write,
+                    'explicit' => false,
+                ];
+            }
         }
     }
     return $out;
@@ -243,10 +264,17 @@ function key_caps(array $key, array $user): array
     $writeEntryIds = array_keys($writeEntries);
     sort($writeEntryIds);
 
+    // 「这把 Key 碰得到的全部节点」= 可读 ∪ 可写。
+    // 给 /v1/me、/v1/groups、MCP kb_info 这类**展示**用：只写 Key 的可读集合
+    // 是空的，但它是真的能往那几个分组写，不列出来调用方会以为这把 Key 没有组。
+    $accessIds = array_values(array_unique(array_merge($readIds, $writeIds)));
+    sort($accessIds);
+
     return [
         // 主节点：优先取「勾选且有读权限」的第一个
         'group_id'       => $boundReadIds[0] ?? ($boundWriteIds[0] ?? (int)($key['group_id'] ?? 0)),
         'group_ids'      => $readIds,          // 展开后（搜索用）
+        'access_ids'     => $accessIds,        // 可读 ∪ 可写（展示用）
         'read_ids'       => $readIds,
         'write_ids'      => $writeIds,
         'bound_ids'      => array_keys($bind), // 真正勾选的节点（界面显示用）
@@ -273,6 +301,29 @@ function caps_can_read(array $caps, int $groupId): bool
 function caps_can_write(array $caps, int $groupId): bool
 {
     return $groupId > 0 && in_array($groupId, $caps['write_ids'] ?? [], true);
+}
+
+/**
+ * 没指定 group_id 时的默认写入节点（3.1.1）。
+ *
+ * 分级授权下「主节点（第一个可读）」不一定可写：比如勾了库 A 只读、
+ * 列 A/C 可写，主节点是 A 库，但往 A 库直接写是不允许的。
+ * 以前端点直接拿 $caps['group_id'] 当默认目标，等于绕过了节点级写权限。
+ * 默认目标必须是「主节点可写就用主节点，否则取第一个可写节点」。
+ */
+function caps_default_write_group(array $caps): int
+{
+    $g = (int)($caps['group_id'] ?? 0);
+    if ($g > 0 && caps_can_write($caps, $g)) {
+        return $g;
+    }
+    foreach (($caps['write_ids'] ?? []) as $x) {
+        $x = (int)$x;
+        if ($x > 0 && caps_can_write($caps, $x)) {
+            return $x;
+        }
+    }
+    return 0;
 }
 
 /**

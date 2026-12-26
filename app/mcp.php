@@ -218,9 +218,11 @@ function mcp_call_tool(string $name, array $args, array $caps, array $user): voi
             . '当前 Key 权限：' . ($caps['read'] ? '读' : '') . ($caps['read'] && $caps['write'] ? ' + ' : '')
             . ($caps['write'] ? '写' : '') . "\n";
         // 绑了多个组时把清单列出来，否则 Agent 不知道还能往哪儿写
-        if (count($caps['group_ids']) > 1) {
-            $text .= "这个 Key 绑定了 " . count($caps['group_ids']) . " 个分组：\n";
-            foreach ($caps['group_ids'] as $x) {
+        // （用 access_ids：只写 Key 的可读集合为空，但可写组也得列出来）
+        $accessIds = $caps['access_ids'] ?? $caps['group_ids'];
+        if (count($accessIds) > 1) {
+            $text .= "这个 Key 绑定了 " . count($accessIds) . " 个分组：\n";
+            foreach ($accessIds as $x) {
                 $gg = group_by_id((int)$x);
                 if (!$gg) {
                     continue;
@@ -373,7 +375,7 @@ function mcp_call_tool(string $name, array $args, array $caps, array $user): voi
          * 而且不会报错，事后要一条条翻出来删。所以这里传了集合外的 group_id 必须硬拒，
          * 并且明确告诉 Agent 有哪些可选，让它下一轮自己改对。
          */
-        $writeGid = $gid;
+        $writeGid = caps_default_write_group($caps);
         if ($wantG > 0) {
             if (!caps_can_write($caps, $wantG)) {
                 $avail = [];
@@ -387,6 +389,9 @@ function mcp_call_tool(string $name, array $args, array $caps, array $user): voi
                     . ($avail ? implode('、', $avail) : '（无）'));
             }
             $writeGid = $wantG;
+        }
+        if ($writeGid <= 0) {
+            mcp_tool_fail('这个 Key 没有可写的分组。');
         }
         $it = [
             'kind'     => 'qa',

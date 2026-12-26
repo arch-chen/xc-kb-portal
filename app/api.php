@@ -174,7 +174,7 @@ function api_handle(): void
         // 2.8.2 起一把 Key 可以绑多个分组：group 保留主分组（老客户端在读），
         // groups 是新字段，把 Key 实际能碰到的组全列出来。
         $gl = [];
-        foreach ($caps['group_ids'] as $gid) {
+        foreach (($caps['access_ids'] ?? $caps['group_ids']) as $gid) {
             $x = group_by_id((int)$gid);
             if ($x) {
                 $gl[] = [
@@ -213,7 +213,7 @@ function api_handle(): void
         // 只返回这把 Key 绑定的分组（2.8.2 起可能不止一个），不列全站——
         // 给 Agent 的能力边界就是它绑的那几个，多列一个都会引来越界尝试。
         $data = [];
-        foreach ($caps['group_ids'] as $gid) {
+        foreach (($caps['access_ids'] ?? $caps['group_ids']) as $gid) {
             $g = group_by_id((int)$gid);
             if (!$g) {
                 continue;
@@ -378,6 +378,13 @@ function api_handle(): void
             }
             update_row('entries', $id, ['status' => 0, 'updated_at' => now_str()]);
             q('DELETE FROM ' . tbl('entry_grams') . ' WHERE entry_id = ?', [$id]);
+            // 3.1.0 向量索引同步清理：与 soft_delete_entry() 保持一致，避免死向量残留
+            if (function_exists('vec_delete')) {
+                try {
+                    vec_delete($id);
+                } catch (Throwable $e) {
+                }
+            }
             audit('api_delete_entry', 'id=' . $id);
             json_out(['ok' => true, 'data' => ['id' => $id, 'deleted' => true]]);
         }
@@ -558,7 +565,11 @@ function api_handle(): void
                  * 实际写进了 A 组，数据已经落库、还不报错，等于凭空多出一份脏数据。
                  * 批量写入时尤其危险——200 条全落错组，事后要一条条挑出来。
                  */
-                $gid = $caps['group_id'];
+                $gid = caps_default_write_group($caps);
+                if ($gid <= 0) {
+                    $errors[] = ['index' => $i, 'message' => '这个 Key 没有可写的分组'];
+                    continue;
+                }
                 $wantGid = (int)($it['group_id'] ?? 0);
                 if ($wantGid > 0) {
                     if (!caps_can_write($caps, $wantGid)) {
@@ -781,7 +792,10 @@ function api_handle(): void
         if ($upGid > 0 && !caps_can_write($caps, $upGid)) {
             api_fail('forbidden', '这个 Key 没有分组 #' . $upGid . ' 的写权限', 403);
         }
-        $targetGid = $upGid > 0 ? $upGid : (int)$caps['group_id'];
+        $targetGid = $upGid > 0 ? $upGid : caps_default_write_group($caps);
+        if ($targetGid <= 0) {
+            api_fail('forbidden', '这个 Key 没有可写的分组', 403);
+        }
         // 挂到某个条目上时，那个条目必须在同一个组（否则文件会被挂到别的组去）
         if ($entryId) {
             $pe = one('SELECT id, group_id FROM ' . tbl('entries') . ' WHERE id = ?', [$entryId]);

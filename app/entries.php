@@ -232,9 +232,8 @@ function issue_api_key(int $userId, string $name, $groupId, bool $canRead, bool 
             'read'  => $prev['read'] || $nodeRead,
             'write' => $prev['write'] || $nodeWrite,
         ];
-        if ($bind[$id]['write']) {
-            $bind[$id]['read'] = true;
-        }
+        // 注意：这里**不能**无条件 `if (write) read = true`。
+        // 纯 int 形状的「只写 Key」靠 read=false 表达，数组形状已在上方补成读写。
     }
     /*
      * 条目级白名单（3.0.0）。
