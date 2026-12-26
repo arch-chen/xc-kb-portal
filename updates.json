@@ -2,9 +2,9 @@
     "schema": 1,
     "repo": "arch-chen/xc-kb-portal",
     "branch": "main",
-    "generated_at": "2026-12-26T05:48:06+00:00",
-    "current_src": "3.1.2",
-    "latest": "3.1.2",
+    "generated_at": "2026-12-26T10:59:04+00:00",
+    "current_src": "3.1.3",
+    "latest": "3.1.3",
     "releases": [
         {
             "version": "1.1.0",
@@ -464,6 +464,15 @@
             "zip": "update-3.1.2.zip",
             "sha256": "873ae4ed8947ddaea735bc1e6a1d7ea611780bc25f0a4a7db3621d23351e61a9",
             "size": 731172
+        },
+        {
+            "version": "3.1.3",
+            "min_version": "3.1.2",
+            "released": "2026-12-26",
+            "notes": "3.1.3：①「我的 API Key」编辑 Key 改为弹窗——点击列表「编辑」不再跳整页，弹窗内直接勾选这把 Key 能读写的库 / 组 / 列与单条内容（读、写分别勾）并保存；直接访问旧编辑地址仍会把同一表单预渲染进弹窗。② 新建与编辑表单新增「允许这把 Key 创建新的知识库」开关：勾上后 Agent 可通过 POST /v1/groups 或 MCP 工具 kb_group_create 新建顶级知识库，新库归你所有并自动授予这把 Key 读写；不勾则完全不能建库。GET /v1/me 的 scopes 新增 create_group。本版需要迁移（api_keys 新增 can_create_group 列，老 Key 默认关闭），升级器会自动执行。",
+            "zip": "update-3.1.3.zip",
+            "sha256": "4fb93e6374eda639207288a338ad04af1f3f5ebf23dac8b2d3f7070acf4bf158",
+            "size": 740401
         }
     ]
 }
