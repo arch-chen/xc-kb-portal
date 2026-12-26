@@ -534,3 +534,309 @@ function key_group_names(array $gids): array
     }
     return $out;
 }
+
+/**
+ * 从 POST 收集并校验一把 Key 的授权范围（3.0.0 新建 / 3.1.2 编辑共用）。
+ *
+ * 为什么抽成一个函数：新建与编辑必须用**同一套**判定——哪些节点有权限、
+ * 写权限怎么按节点降级、条目白名单怎么校验。两处各抄一份，迟早出现
+ * 「新建时能勾写、编辑时被拒」这种对不上的状态。
+ *
+ * 收两种提交形状：
+ *   新：node_ids[]（读）、node_write[]（其中要写的节点）、
+ *       entry_ids[] / entry_write[]（条目白名单）。
+ *   老：group_ids[] + can_write=1 全局开关（CLI / 老脚本还在用）。
+ *
+ * 校验规则：
+ *   - 节点必须在当前用户自己的权限内（读或写有一项），没权限的剔除并计数；
+ *     「写」还要求用户在该节点本身有写权限，否则降成只读；
+ *   - 条目只看它所在分组的权限（条目所属节点不必被勾）；
+ *   - 允许「一个节点都不勾、只勾一条内容」，由 issue_api_key()/update_api_key_grant()
+ *     用该条目所在分组做占位主分组（不写连接表，不构成节点授权）。
+ *
+ * @return array{nodes: array<int, array{id:int, read:bool, write:bool}>,
+ *               entries: array<int, array{id:int, read:bool, write:bool}>,
+ *               picked: int, denied: int, entryDenied: int,
+ *               askedWrite: bool, gotWrite: bool}
+ */
+function key_grant_from_post(int $uid): array
+{
+    $nodesRaw = $_POST['node_ids'] ?? null;
+    $writeRaw = $_POST['node_write'] ?? null;
+    $gidsRaw = $_POST['group_ids'] ?? null;
+    if (!is_array($gidsRaw)) {
+        $gidsRaw = post('group_id') !== '' ? [post('group_id')] : [];
+    }
+
+    $gids = [];
+    /** @var array<int,bool> $wantWriteAt 用户显式勾了「写」的节点 */
+    $wantWriteAt = [];
+    if (is_array($nodesRaw) && $nodesRaw) {
+        foreach ($nodesRaw as $g) {
+            $g = (int)$g;
+            if ($g > 0 && !in_array($g, $gids, true)) {
+                $gids[] = $g;
+            }
+        }
+        foreach ((array)$writeRaw as $g) {
+            $g = (int)$g;
+            if ($g > 0) {
+                $wantWriteAt[$g] = true;
+            }
+        }
+    } else {
+        // 老形状：全局开关 = 每个节点同一套标记
+        foreach ((array)$gidsRaw as $g) {
+            $g = (int)$g;
+            if ($g > 0 && !in_array($g, $gids, true)) {
+                $gids[] = $g;
+            }
+        }
+        if (post('can_write') === '1') {
+            foreach ($gids as $g) {
+                $wantWriteAt[$g] = true;
+            }
+        }
+    }
+
+    $nodes = [];
+    $denied = 0;
+    foreach ($gids as $g) {
+        $perm = group_perm($uid, $g);
+        if (!$perm['read'] && !$perm['write']) {
+            $denied++;
+            continue;
+        }
+        $nodes[$g] = [
+            'id'    => $g,
+            'read'  => true,
+            'write' => !empty($wantWriteAt[$g]) && !empty($perm['write']),
+        ];
+    }
+
+    /*
+     * 条目级勾选（3.0.0）。
+     *
+     * 关键点：条目所属节点**不需要**被勾。用户原话是
+     * 「库的下级有组和文档，那我授权组1 + 文档」——组1 覆盖组1，
+     * 文档可能挂在没授权的组2 下，单独勾它就是把这一条单独放出去。
+     * 所以这里只校验用户自己对**该条目所在分组**有没有权限。
+     */
+    $entries = [];
+    $entryDenied = 0;
+    $pickedEntries = 0;
+    $entryRaw = $_POST['entry_ids'] ?? null;
+    $entryWriteRaw = $_POST['entry_write'] ?? [];
+    if (is_array($entryRaw)) {
+        $entryWriteAt = [];
+        foreach ((array)$entryWriteRaw as $e) {
+            $e = (int)$e;
+            if ($e > 0) {
+                $entryWriteAt[$e] = true;
+            }
+        }
+        $eids = [];
+        foreach ($entryRaw as $e) {
+            $e = (int)$e;
+            if ($e > 0 && !in_array($e, $eids, true)) {
+                $eids[] = $e;
+            }
+        }
+        $pickedEntries = count($eids);
+        if ($eids) {
+            // 一次查全：逐条查会变成 N+1（用户可能勾几十条）
+            $iph = implode(',', array_fill(0, count($eids), '?'));
+            $erows = [];
+            try {
+                $erows = all(
+                    'SELECT id, group_id FROM ' . tbl('entries') . ' WHERE id IN (' . $iph . ')',
+                    $eids
+                );
+            } catch (Throwable $e) {
+                $erows = [];
+            }
+            $byId = [];
+            foreach ($erows as $er) {
+                $byId[(int)$er['id']] = (int)$er['group_id'];
+            }
+            foreach ($eids as $eid) {
+                $gidOf = $byId[$eid] ?? 0;
+                if (!$gidOf) {
+                    $entryDenied++;   // 已被删除
+                    continue;
+                }
+                $perme = group_perm($uid, $gidOf);
+                if (!$perme['read'] && !$perme['write']) {
+                    $entryDenied++;
+                    continue;
+                }
+                $entries[$eid] = [
+                    'id'    => $eid,
+                    'read'  => true,
+                    'write' => !empty($entryWriteAt[$eid]) && !empty($perme['write']),
+                ];
+            }
+        }
+    }
+
+    // 有勾「写」但全被降成只读时，页面要能说清原因，否则用户以为勾选坏了
+    $askedWrite = count($wantWriteAt) > 0 || count((array)$entryWriteRaw) > 0;
+    $gotWrite = false;
+    foreach ($nodes as $n) {
+        if ($n['write']) {
+            $gotWrite = true;
+        }
+    }
+    foreach ($entries as $n) {
+        if ($n['write']) {
+            $gotWrite = true;
+        }
+    }
+
+    return [
+        'nodes'       => $nodes,
+        'entries'     => $entries,
+        'picked'      => count($gids) + $pickedEntries,
+        'denied'      => $denied,
+        'entryDenied' => $entryDenied,
+        'askedWrite'  => $askedWrite,
+        'gotWrite'    => $gotWrite,
+    ];
+}
+
+/**
+ * 修改一把已有 Key 的名称 / 有效期 / 授权范围（3.1.2）。
+ *
+ * 不换 Key 明文（已接入的 Agent 不需要改配置），只重写两张绑定表并同步
+ * api_keys 的主分组 / 全局读写开关。调用方负责校验「本人、未吊销」；
+ * 这里保证原子性：整套授权要么全部换完，要么保持原样。
+ *
+ * 为什么主分组取「第一个勾选的节点」而不是保留旧值：
+ *   key_caps() 的 group_id 只作展示与兜底，绑定的第一个节点是用户最直观的
+ *   「主范围」。旧值可能已经被取消勾选，留着会让列表显示指向一个未授权节点。
+ *
+ * @param array<int, array{id:int, read:bool, write:bool}> $nodes
+ * @param array<int, array{id:int, read:bool, write:bool}> $entries
+ */
+function update_api_key_grant(int $keyId, string $name, array $nodes, array $entries, ?string $expiresAt): void
+{
+    if ($keyId <= 0) {
+        throw new RuntimeException('Key 不存在');
+    }
+
+    $bind = [];
+    $order = [];
+    foreach ($nodes as $n) {
+        $gid = (int)($n['id'] ?? 0);
+        if ($gid <= 0) {
+            continue;
+        }
+        $read = !empty($n['read']);
+        $write = !empty($n['write']);
+        if ($write) {
+            $read = true; // 写必然含读
+        }
+        if (!$read) {
+            continue;
+        }
+        if (!isset($bind[$gid])) {
+            $order[] = $gid;
+            $bind[$gid] = ['read' => false, 'write' => false];
+        }
+        $bind[$gid]['read'] = true;
+        $bind[$gid]['write'] = $bind[$gid]['write'] || $write;
+    }
+
+    $eBind = [];
+    $eOrder = [];
+    foreach ($entries as $e) {
+        $eid = (int)($e['id'] ?? 0);
+        if ($eid <= 0) {
+            continue;
+        }
+        $read = !empty($e['read']);
+        $write = !empty($e['write']);
+        if ($write) {
+            $read = true;
+        }
+        if (!$read) {
+            continue;
+        }
+        if (!isset($eBind[$eid])) {
+            $eOrder[] = $eid;
+            $eBind[$eid] = ['read' => true, 'write' => false];
+        }
+        $eBind[$eid]['write'] = $eBind[$eid]['write'] || $write;
+    }
+
+    if (!$order && !$eOrder) {
+        throw new RuntimeException('至少要绑定一个分组或一条内容');
+    }
+
+    if (!$order) {
+        // 只有条目白名单：主分组取第一条所在的分组，仅作占位、不写连接表
+        $g0 = (int)val('SELECT group_id FROM ' . tbl('entries') . ' WHERE id = ?', [$eOrder[0]], 0);
+        if ($g0 <= 0) {
+            throw new RuntimeException('勾选的内容已被删除，无法保存');
+        }
+        $primary = $g0;
+    } else {
+        $primary = $order[0];
+    }
+
+    $anyWrite = false;
+    foreach ($bind as $b) {
+        if ($b['write']) {
+            $anyWrite = true;
+        }
+    }
+    foreach ($eBind as $b) {
+        if ($b['write']) {
+            $anyWrite = true;
+        }
+    }
+
+    $pdo = db();
+    $started = false;
+    try {
+        if (!$pdo->inTransaction()) {
+            $pdo->beginTransaction();
+            $started = true;
+        }
+        q('DELETE FROM ' . tbl('api_key_groups') . ' WHERE key_id = ?', [$keyId]);
+        foreach ($order as $gid) {
+            insert_row('api_key_groups', [
+                'key_id'     => $keyId,
+                'group_id'   => $gid,
+                'node_read'  => 1,
+                'node_write' => $bind[$gid]['write'] ? 1 : 0,
+                'created_at' => now_str(),
+            ]);
+        }
+        q('DELETE FROM ' . tbl('api_key_entries') . ' WHERE key_id = ?', [$keyId]);
+        foreach ($eOrder as $eid) {
+            insert_row('api_key_entries', [
+                'key_id'     => $keyId,
+                'entry_id'   => $eid,
+                'node_read'  => 1,
+                'node_write' => $eBind[$eid]['write'] ? 1 : 0,
+                'created_at' => now_str(),
+            ]);
+        }
+        update_row('api_keys', $keyId, [
+            'name'       => mb_substr($name !== '' ? $name : 'default', 0, 100, 'UTF-8'),
+            'group_id'   => $primary,
+            'can_read'   => 1,
+            'can_write'  => $anyWrite ? 1 : 0,
+            'expires_at' => $expiresAt,
+        ]);
+        if ($started) {
+            $pdo->commit();
+        }
+    } catch (Throwable $e) {
+        if ($started && $pdo->inTransaction()) {
+            $pdo->rollBack();
+        }
+        throw $e;
+    }
+}

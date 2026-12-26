@@ -1033,158 +1033,20 @@ function ctrl_keys(): void
              * 老形状（group_ids[] + can_read/can_write 全局开关）继续收，
              * 因为 CLI 脚本与老前端还在用它；两种都传时以 node_* 为准。
              */
-            $nodesRaw = $_POST['node_ids'] ?? null;
-            $writeRaw = $_POST['node_write'] ?? null;
-            $gidsRaw = $_POST['group_ids'] ?? null;
-            if (!is_array($gidsRaw)) {
-                $gidsRaw = post('group_id') !== '' ? [post('group_id')] : [];
-            }
-
-            $gids = [];
-            /** @var array<int,bool> $wantWriteAt 用户显式勾了「写」的节点 */
-            $wantWriteAt = [];
-            if (is_array($nodesRaw) && $nodesRaw) {
-                foreach ($nodesRaw as $g) {
-                    $g = (int)$g;
-                    if ($g > 0 && !in_array($g, $gids, true)) {
-                        $gids[] = $g;
-                    }
-                }
-                foreach ((array)$writeRaw as $g) {
-                    $g = (int)$g;
-                    if ($g > 0) {
-                        $wantWriteAt[$g] = true;
-                    }
-                }
-            } else {
-                foreach ($gidsRaw as $g) {
-                    $g = (int)$g;
-                    if ($g > 0 && !in_array($g, $gids, true)) {
-                        $gids[] = $g;
-                    }
-                }
-                // 老形状：全局开关 = 每个节点同一套标记
-                if (post('can_write') === '1') {
-                    foreach ($gids as $g) {
-                        $wantWriteAt[$g] = true;
-                    }
-                }
-            }
-
-            if (!$gids) {
-                flash('请至少勾选一个库、组、列，或单独勾一条内容', 'err');
-                redirect(u('keys'));
-            }
-
-            /*
-             * 逐个节点校验权限，并把没权限的剔掉。
-             *
-             * 为什么是「剔除」而不是「整单失败」：节点列表是动态的，用户勾了三个、
-             * 提交前管理员刚好撤掉其中一个的授权，这种情况整单失败对他来说莫名其妙。
-             * 但如果一个都不剩，就得明确报错——否则会生成一把什么都干不了的 Key。
-             *
-             * 注意写权限是按**节点**校验的：勾了 A 库（可写）和 B 库（只读），
-             * 那把 Key 在 A 能写、在 B 只能读。这是分级授权的核心，不能退化成
-             * 「有一个不能写就整把 Key 都不能写」——那样勾 B 就等于把 A 也废了。
-             */
-            $okNodes = [];
-            $denied = 0;
-            foreach ($gids as $g) {
-                $perm = group_perm($uid, $g);
-                if (!$perm['read'] && !$perm['write']) {
-                    $denied++;
-                    continue;
-                }
-                $okNodes[$g] = [
-                    'id'    => $g,
-                    'read'  => true,
-                    'write' => !empty($wantWriteAt[$g]) && !empty($perm['write']),
-                ];
-            }
-
-            /*
-             * 条目级勾选（3.0.0）。
-             *
-             * 与节点那套一模一样的规则：没权限的剔掉，写要单独校验。
-             * 「剔除」而不是整单失败的理由也相同（条目可能刚被删/刚被移走）。
-             *
-             * 关键点：条目所属节点**不需要**被勾。用户原话是
-             * 「库的下级有组和文档，那我授权组1 + 文档」——组1 覆盖组1，
-             * 文档可能挂在没授权的组2 下，单独勾它就是把这一条单独放出去。
-             * 所以这里只校验用户自己对**该条目所在分组**有没有权限，
-             * 不去要求节点也在 $okNodes 里。
-             */
-            $okEntries = [];
-            $eDenied = 0;
-            $entryRaw = $_POST['entry_ids'] ?? null;
-            if (is_array($entryRaw)) {
-                $entryWriteAt = [];
-                foreach ((array)($_POST['entry_write'] ?? []) as $e) {
-                    $e = (int)$e;
-                    if ($e > 0) {
-                        $entryWriteAt[$e] = true;
-                    }
-                }
-                $eids = [];
-                foreach ($entryRaw as $e) {
-                    $e = (int)$e;
-                    if ($e > 0 && !in_array($e, $eids, true)) {
-                        $eids[] = $e;
-                    }
-                }
-                if ($eids) {
-                    // 一次查全：逐条查会变成 N+1（用户可能勾几十条）
-                    $iph = implode(',', array_fill(0, count($eids), '?'));
-                    $erows = [];
-                    try {
-                        $erows = all(
-                            'SELECT id, group_id FROM ' . tbl('entries') . ' WHERE id IN (' . $iph . ')',
-                            $eids
-                        );
-                    } catch (Throwable $e) {
-                        $erows = [];
-                    }
-                    $byId = [];
-                    foreach ($erows as $er) {
-                        $byId[(int)$er['id']] = (int)$er['group_id'];
-                    }
-                    foreach ($eids as $eid) {
-                        $gidOf = $byId[$eid] ?? 0;
-                        if (!$gidOf) {
-                            $eDenied++;   // 已被删除
-                            continue;
-                        }
-                        $perme = group_perm($uid, $gidOf);
-                        if (!$perme['read'] && !$perme['write']) {
-                            $eDenied++;
-                            continue;
-                        }
-                        $okEntries[$eid] = [
-                            'id'    => $eid,
-                            'read'  => true,
-                            'write' => !empty($entryWriteAt[$eid]) && !empty($perme['write']),
-                        ];
-                    }
-                }
-            }
-
+            $grant = key_grant_from_post($uid);
+            $okNodes = $grant['nodes'];
+            $okEntries = $grant['entries'];
             if (!$okNodes && !$okEntries) {
-                flash('你没有所选内容的权限', 'err');
+                flash($grant['picked'] === 0
+                    ? '请至少勾选一个库、组、列，或单独勾一条内容'
+                    : '你没有所选内容的权限', 'err');
                 redirect(u('keys'));
             }
+            $denied = $grant['denied'];
+            $eDenied = $grant['entryDenied'];
             // 有勾「写」但全被降成只读时，要说清原因，否则用户以为勾选坏了
-            $askedWrite = count($wantWriteAt) > 0;
-            $gotWrite = false;
-            foreach ($okNodes as $n) {
-                if ($n['write']) {
-                    $gotWrite = true;
-                }
-            }
-            foreach ($okEntries as $n) {
-                if ($n['write']) {
-                    $gotWrite = true;
-                }
-            }
+            $askedWrite = $grant['askedWrite'];
+            $gotWrite = $grant['gotWrite'];
 
             $exp = post('expires_at');
             if ($exp !== '' && !preg_match('/^\d{4}-\d{2}-\d{2}$/', $exp)) {
@@ -1224,6 +1086,73 @@ function ctrl_keys(): void
             flash($msg);
             redirect(u('keys'));
         }
+        /*
+         * 3.1.2：编辑已有 Key 的名称 / 有效期 / 读写授权。
+         *
+         * 与新建共用 key_grant_from_post() 的校验，唯一区别是「改哪一把」：
+         * 必须本人创建且未吊销。Key 明文不变，只重写授权关系，
+         * 已接入的 Agent 不需要换 Key。
+         */
+        if ($action === 'update') {
+            $kid = (int)post('id');
+            $row = one('SELECT * FROM ' . tbl('api_keys') . ' WHERE id = ? AND user_id = ?', [$kid, $uid]);
+            if (!$row) {
+                flash('Key 不存在或不是你的，无法编辑', 'err');
+                redirect(u('keys'));
+            }
+            if ((int)$row['revoked'] === 1) {
+                flash('已吊销的 Key 不能编辑', 'err');
+                redirect(u('keys'));
+            }
+            $grant = key_grant_from_post($uid);
+            $okNodes = $grant['nodes'];
+            $okEntries = $grant['entries'];
+            if (!$okNodes && !$okEntries) {
+                flash($grant['picked'] === 0
+                    ? '请至少勾选一个库、组、列，或单独勾一条内容'
+                    : '你没有所选内容的权限', 'err');
+                redirect(u('keys', ['edit' => $kid]));
+            }
+            $name = post('name');
+            if ($name === '') {
+                $name = (string)$row['name'];
+            }
+            $exp = post('expires_at');
+            if ($exp !== '' && !preg_match('/^\d{4}-\d{2}-\d{2}$/', $exp)) {
+                $exp = '';
+            }
+            try {
+                update_api_key_grant(
+                    $kid,
+                    $name,
+                    array_values($okNodes),
+                    array_values($okEntries),
+                    $exp !== '' ? $exp . ' 23:59:59' : null
+                );
+            } catch (Throwable $e) {
+                flash('保存失败：' . $e->getMessage(), 'err');
+                redirect(u('keys', ['edit' => $kid]));
+            }
+            audit('update_api_key', 'id=' . $kid
+                . ' nodes=' . implode(',', array_keys($okNodes))
+                . ' entries=' . implode(',', array_keys($okEntries))
+                . ' write=' . implode(',', array_map(
+                    static fn($n) => (int)$n['id'],
+                    array_filter($okNodes, static fn($n) => !empty($n['write']))
+                )));
+            $msg = 'Key 授权已更新，明文不变，已接入的 Agent 无需改配置';
+            if ($grant['denied'] > 0) {
+                $msg .= '（有 ' . $grant['denied'] . ' 个节点因你没有权限已跳过）';
+            }
+            if ($grant['entryDenied'] > 0) {
+                $msg .= '（有 ' . $grant['entryDenied'] . ' 条内容因你没有权限或已被删除已跳过）';
+            }
+            if ($grant['askedWrite'] && !$grant['gotWrite']) {
+                $msg .= '。注意：你勾了「写」，但在这些内容上你自己没有写权限，所以这把 Key 是只读的';
+            }
+            flash($msg);
+            redirect(u('keys'));
+        }
         if ($action === 'revoke') {
             $kid = (int)post('id');
             $row = one('SELECT * FROM ' . tbl('api_keys') . ' WHERE id = ? AND user_id = ?', [$kid, $uid]);
@@ -1238,6 +1167,55 @@ function ctrl_keys(): void
 
     $newKey = $_SESSION['new_key'] ?? null;
     unset($_SESSION['new_key']);
+
+    /*
+     * 3.1.2：编辑已有 Key（?r=keys&edit=ID）。
+     *
+     * 只能编辑本人创建、未吊销的 Key；表单与「新建 Key」共用同一套树形勾选。
+     * 回显值来自 key_bindings() / key_entry_bindings()，与 API 判定同源——
+     * 不能另外按 api_key_groups 直查，否则迁移兜底形态的老 Key 会显示成空的。
+     */
+    $editing = null;
+    $pickChecked = [];
+    $pickEntryChecked = [];
+    $editNote = '';
+    $editLostNodes = 0;
+    $editLostEntries = 0;
+    $editId = (int)get_q('edit');
+    if ($editId > 0) {
+        $er = one('SELECT * FROM ' . tbl('api_keys') . ' WHERE id = ? AND user_id = ?', [$editId, $uid]);
+        if (!$er) {
+            flash('Key 不存在或不是你的，无法编辑', 'err');
+            redirect(u('keys'));
+        }
+        if ((int)$er['revoked'] === 1) {
+            flash('已吊销的 Key 不能编辑', 'err');
+            redirect(u('keys'));
+        }
+        $editing = $er;
+        $writeOnly = false;
+        foreach (key_bindings($er) as $gid => $b) {
+            $gid = (int)$gid;
+            if (!empty($b['write']) && empty($b['read'])) {
+                $writeOnly = true;
+            }
+            // 勾选界面里「写」自动包含「读」：只写绑定按读写回显，保存前用户能看到
+            $pickChecked[$gid] = [
+                'read'  => !empty($b['read']) || !empty($b['write']),
+                'write' => !empty($b['write']),
+            ];
+        }
+        foreach (key_entry_bindings($er) as $eid => $b) {
+            $pickEntryChecked[(int)$eid] = [
+                'read'  => true,
+                'write' => !empty($b['write']),
+            ];
+        }
+        if ($writeOnly) {
+            $editNote = '原 Key 含「只写」授权：勾选界面里写权限自动包含读，保存后会按勾选结果显示（即同时可读）。';
+        }
+    }
+
     $rows = all('SELECT k.*, g.name AS group_name, g.slug AS group_slug
                  FROM ' . tbl('api_keys') . ' k
                  LEFT JOIN ' . tbl('groups') . ' g ON g.id = k.group_id
@@ -1318,6 +1296,70 @@ function ctrl_keys(): void
         $pickEntryGranted[(int)$en['id']] = ['read' => (bool)$p['read'], 'write' => (bool)$p['write']];
     }
     /*
+     * 3.1.2：编辑已有 Key 时，把「已授权但不在最近 300 条里」的条目补回勾选列表，
+     * 否则它在表单里看不到，保存时会被静默移除。同时统计原授权里已失去权限的
+     * 节点 / 条目，在编辑面板提示「保存后会被移除」。
+     */
+    if ($editing) {
+        $haveNodeIds = [];
+        foreach ($pickNodes as $pn) {
+            $haveNodeIds[(int)$pn['id']] = true;
+        }
+        foreach (array_keys($pickChecked) as $gid) {
+            if (!isset($haveNodeIds[(int)$gid])) {
+                $editLostNodes++;
+            }
+        }
+        if ($pickEntryChecked) {
+            $listedEntries = [];
+            foreach ($pickEntries as $en) {
+                $listedEntries[(int)$en['id']] = true;
+            }
+            $missingEntries = [];
+            foreach (array_keys($pickEntryChecked) as $eid) {
+                if (!isset($listedEntries[(int)$eid])) {
+                    $missingEntries[] = (int)$eid;
+                }
+            }
+            if ($missingEntries) {
+                $ph = implode(',', array_fill(0, count($missingEntries), '?'));
+                $rowsMissing = [];
+                try {
+                    $rowsMissing = all(
+                        'SELECT id, group_id, kind, title, question FROM ' . tbl('entries')
+                        . ' WHERE status = 1 AND id IN (' . $ph . ')',
+                        $missingEntries
+                    );
+                } catch (Throwable $e) {
+                    $rowsMissing = [];
+                }
+                $foundMissing = [];
+                foreach ($rowsMissing as $en) {
+                    $eid = (int)$en['id'];
+                    $foundMissing[$eid] = true;
+                    $gid = (int)$en['group_id'];
+                    if (!in_array($gid, $pickableGids, true)) {
+                        $editLostEntries++;
+                        continue;
+                    }
+                    $p = $perms[$gid] ?? group_perm($uid, $gid);
+                    if (!$p['read'] && !$p['write']) {
+                        $editLostEntries++;
+                        continue;
+                    }
+                    $pickEntries[] = $en;
+                    $pickEntryGranted[$eid] = ['read' => (bool)$p['read'], 'write' => (bool)$p['write']];
+                }
+                // 已被删除 / 已下架的条目也算「保存后会被移除」
+                foreach ($missingEntries as $eid) {
+                    if (!isset($foundMissing[$eid])) {
+                        $editLostEntries++;
+                    }
+                }
+            }
+        }
+    }
+    /*
      * 每把 Key 的分组清单（2.8.2）。
      *
      * 列表要显示「绑了哪几个组」，但一把 Key 一条查询会变成 N+1。
@@ -1391,6 +1433,9 @@ function ctrl_keys(): void
         'pickNodes' => $pickNodes, 'pickGranted' => $pickGranted,
         'pickEntries' => $pickEntries, 'pickEntryGranted' => $pickEntryGranted,
         'pickEntryTotal' => $pickEntryTotal,
+        'editing' => $editing, 'pickChecked' => $pickChecked,
+        'pickEntryChecked' => $pickEntryChecked, 'editNote' => $editNote,
+        'editLostNodes' => $editLostNodes, 'editLostEntries' => $editLostEntries,
     ]);
 }
 

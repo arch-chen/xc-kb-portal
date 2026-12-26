@@ -135,20 +135,42 @@ $tipKey = '<p>Key 只显示一次明文，之后库里留加密副本，可随�
 </section>
 
 <div class="two-col">
-  <section class="panel">
-    <?= panel_title('新建 Key', $tipKey) ?>
+  <section class="panel" id="keyForm">
+    <?php if (!empty($editing)): ?>
+      <?= panel_title('编辑 Key：' . (string)$editing['name'],
+          '<p>修改这把 Key 能读写的库 / 组 / 列或单条内容，也可以改名称和有效期。</p>'
+          . '<p class="muted">Key 明文不变，已经配置好的 Agent 不需要改配置；保存后新权限立刻生效。</p>') ?>
+    <?php else: ?>
+      <?= panel_title('新建 Key', $tipKey) ?>
+    <?php endif; ?>
     <?php if (!$groups): ?>
       <div class="empty">你还没有可访问的分组，请联系管理员授权。</div>
     <?php else: ?>
       <form method="post" action="<?= e(u('keys')) ?>" class="form">
         <?= csrf_field() ?>
-        <input type="hidden" name="action" value="create">
+        <?php if (!empty($editing)): ?>
+          <input type="hidden" name="action" value="update">
+          <input type="hidden" name="id" value="<?= (int)$editing['id'] ?>">
+        <?php else: ?>
+          <input type="hidden" name="action" value="create">
+        <?php endif; ?>
+        <?php if (!empty($editing) && ($editNote !== '' || $editLostNodes > 0 || $editLostEntries > 0)): ?>
+          <div class="hint">
+            <?php if ($editNote !== ''): ?><?= e($editNote) ?><?php endif; ?>
+            <?php if ($editLostNodes > 0 || $editLostEntries > 0): ?>
+              <?= $editNote !== '' ? '<br>' : '' ?>原授权里有
+              <?= $editLostNodes > 0 ? $editLostNodes . ' 个节点' : '' ?><?= $editLostNodes > 0 && $editLostEntries > 0 ? '、' : '' ?><?= $editLostEntries > 0 ? $editLostEntries . ' 条内容' : '' ?>
+              已不在你的权限范围内，保存后会被移除。
+            <?php endif; ?>
+          </div>
+        <?php endif; ?>
         <label>名称
-          <input type="text" name="name" placeholder="例如：客服 Agent" maxlength="60">
+          <input type="text" name="name" placeholder="例如：客服 Agent" maxlength="60"
+                 value="<?= e(!empty($editing) ? (string)$editing['name'] : '') ?>">
         </label>
         <?php
         /*
-         * 分级授权勾选（3.0.0）。
+         * 分级授权勾选（3.0.0；3.1.2 起编辑时回显已勾项）。
          *
          * 3.0.0 之前这里是平铺的 group_ids[] + 一对全局读/写开关。
          * 现在改成树 + 每节点独立读写，语义见 app/views/_tree_pick.php 头注。
@@ -165,12 +187,12 @@ $tipKey = '<p>Key 只显示一次明文，之后库里留加密副本，可随�
           <div class="tree-pick" id="keyTreePick">
             <?php
             $pickNodes = $pickNodes ?? [];
-            $pickChecked = [];
+            $pickChecked = $pickChecked ?? [];
             $pickName = 'node';
             $pickGranted = $pickGranted ?? [];
             $pickCompact = false;
             $pickEntries = $pickEntries ?? [];
-            $pickEntryChecked = [];
+            $pickEntryChecked = $pickEntryChecked ?? [];
             $pickEntryName = 'entry';
             $pickEntryGranted = $pickEntryGranted ?? [];
             $pickEntryTotal = $pickEntryTotal ?? count($pickEntries);
@@ -186,14 +208,22 @@ $tipKey = '<p>Key 只显示一次明文，之后库里留加密副本，可随�
         </div>
         <div class="hint">
           写权限需要你本身在对应内容上有写权限；只勾了只读内容时，写入不会生效。
-          一个都不勾无法生成 Key。<br>
+          一个都不勾无法<?= !empty($editing) ? '保存' : '生成 Key' ?>。<br>
           勾「组」等于勾这个组下的全部内容；如果只想放开组里的某一篇，就勾「组」里的那条条目——
           两者可以混着来，比如「组1」+「组2 里的某篇文档」。
         </div>
         <label>有效期（留空为永久）
-          <input type="date" name="expires_at">
+          <input type="date" name="expires_at"
+                 value="<?= e(!empty($editing) && !empty($editing['expires_at']) ? substr((string)$editing['expires_at'], 0, 10) : '') ?>">
         </label>
-        <button class="btn primary" type="submit">生成 Key</button>
+        <?php if (!empty($editing)): ?>
+          <div class="pick-actions">
+            <button class="btn primary" type="submit">保存修改</button>
+            <a class="btn" href="<?= e(u('keys')) ?>">取消</a>
+          </div>
+        <?php else: ?>
+          <button class="btn primary" type="submit">生成 Key</button>
+        <?php endif; ?>
       </form>
     <?php endif; ?>
   </section>
@@ -330,7 +360,9 @@ print(kb.search("库存清零", limit=3))</code></pre>
             <td class="tiny"><?= e(substr((string)$r['created_at'], 0, 10)) ?></td>
             <td class="right">
               <?php if ((int)$r['revoked'] === 0): ?>
-                <form method="post" action="<?= e(u('keys')) ?>" onsubmit="return confirm('吊销后使用该 Key 的 Agent 会立刻失效，确定？')">
+                <a class="link" href="<?= e(u('keys', ['edit' => (int)$r['id']]) . '#keyForm') ?>">编辑</a>
+                <form method="post" action="<?= e(u('keys')) ?>" class="inline-form"
+                      onsubmit="return confirm('吊销后使用该 Key 的 Agent 会立刻失效，确定？')">
                   <?= csrf_field() ?>
                   <input type="hidden" name="action" value="revoke">
                   <input type="hidden" name="id" value="<?= (int)$r['id'] ?>">
