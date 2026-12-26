@@ -2,9 +2,9 @@
     "schema": 1,
     "repo": "arch-chen/xc-kb-portal",
     "branch": "main",
-    "generated_at": "2026-12-26T01:51:11+00:00",
-    "current_src": "3.1.1",
-    "latest": "3.1.1",
+    "generated_at": "2026-12-26T05:48:06+00:00",
+    "current_src": "3.1.2",
+    "latest": "3.1.2",
     "releases": [
         {
             "version": "1.1.0",
@@ -455,6 +455,15 @@
             "zip": "update-3.1.1.zip",
             "sha256": "3c0295b0408acf3238c18e6e86a8493089298b46b72f2d0a2cd2d8ade2ff515b",
             "size": 727360
+        },
+        {
+            "version": "3.1.2",
+            "min_version": "3.1.1",
+            "released": "2026-12-26",
+            "notes": "3.1.2：用户端「我的 API Key」支持编辑已有 Key——在列表点「编辑」可修改名称、有效期、能读写的库 / 组 / 列以及单条内容白名单（读、写分别勾）。Key 明文不变，已接入的 Agent 无需改配置，保存后新权限立即生效；只读 Key 勾写会按你的自身权限自动降级，无权限的节点与条目会被剔除并提示。同时修正了「只勾一条内容不能创建 Key」的旧限制。",
+            "zip": "update-3.1.2.zip",
+            "sha256": "873ae4ed8947ddaea735bc1e6a1d7ea611780bc25f0a4a7db3621d23351e61a9",
+            "size": 731172
         }
     ]
 }
