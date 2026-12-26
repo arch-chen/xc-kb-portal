@@ -39,6 +39,9 @@ $tipKey = '<p>Key 只显示一次明文，之后库里留加密副本，可随�
     . '「写」需要你自己在那个节点上本来就有写权限，否则勾了也不会生效，页面会禁用。</p>'
     . '<p><b>宪章会自动带上。</b>Agent 用这把 Key 读任何一个节点之前，'
     . '服务端会把从库到该节点沿途的宪章一起给它，不需要单独授权宪章。</p>'
+    . '<p><b>允许创建新知识库。</b>勾上后这把 Key 可以调用 <code>POST /v1/groups</code>'
+    . '（或 MCP 工具 <code>kb_group_create</code>）新建顶级「库」；新建的库归你所有，'
+    . '并自动授予这把 Key 读写。一个节点都不勾也能只开这一项。</p>'
     . '<p><b>有效期</b>留空即永久。到期或吊销后，用它的 Agent 会立刻失效。</p>';
 ?>
 
@@ -136,63 +139,42 @@ $tipKey = '<p>Key 只显示一次明文，之后库里留加密副本，可随�
 
 <div class="two-col">
   <section class="panel" id="keyForm">
-    <?php if (!empty($editing)): ?>
-      <?= panel_title('编辑 Key：' . (string)$editing['name'],
-          '<p>修改这把 Key 能读写的库 / 组 / 列或单条内容，也可以改名称和有效期。</p>'
-          . '<p class="muted">Key 明文不变，已经配置好的 Agent 不需要改配置；保存后新权限立刻生效。</p>') ?>
-    <?php else: ?>
-      <?= panel_title('新建 Key', $tipKey) ?>
-    <?php endif; ?>
+    <?= panel_title('新建 Key', $tipKey) ?>
     <?php if (!$groups): ?>
-      <div class="empty">你还没有可访问的分组，请联系管理员授权。</div>
-    <?php else: ?>
-      <form method="post" action="<?= e(u('keys')) ?>" class="form">
-        <?= csrf_field() ?>
-        <?php if (!empty($editing)): ?>
-          <input type="hidden" name="action" value="update">
-          <input type="hidden" name="id" value="<?= (int)$editing['id'] ?>">
-        <?php else: ?>
-          <input type="hidden" name="action" value="create">
-        <?php endif; ?>
-        <?php if (!empty($editing) && ($editNote !== '' || $editLostNodes > 0 || $editLostEntries > 0)): ?>
-          <div class="hint">
-            <?php if ($editNote !== ''): ?><?= e($editNote) ?><?php endif; ?>
-            <?php if ($editLostNodes > 0 || $editLostEntries > 0): ?>
-              <?= $editNote !== '' ? '<br>' : '' ?>原授权里有
-              <?= $editLostNodes > 0 ? $editLostNodes . ' 个节点' : '' ?><?= $editLostNodes > 0 && $editLostEntries > 0 ? '、' : '' ?><?= $editLostEntries > 0 ? $editLostEntries . ' 条内容' : '' ?>
-              已不在你的权限范围内，保存后会被移除。
-            <?php endif; ?>
-          </div>
-        <?php endif; ?>
-        <label>名称
-          <input type="text" name="name" placeholder="例如：客服 Agent" maxlength="60"
-                 value="<?= e(!empty($editing) ? (string)$editing['name'] : '') ?>">
-        </label>
-        <?php
-        /*
-         * 分级授权勾选（3.0.0；3.1.2 起编辑时回显已勾项）。
-         *
-         * 3.0.0 之前这里是平铺的 group_ids[] + 一对全局读/写开关。
-         * 现在改成树 + 每节点独立读写，语义见 app/views/_tree_pick.php 头注。
-         *
-         * 为什么把「读」也做成勾选而不是默认全选：Key 是给 Agent 用的，
-         * 范围越明确越好排查；而且勾选本身就是「这个 Agent 该看哪里」的说明。
-         */
-        ?>
-        <div class="field-group">
-          <div class="field-label">
-            授权范围
-            <span class="tiny muted">（勾库 = 含库里全部组和列；组下的「文档 / 问答」也能单独勾；右侧「写」独立勾）</span>
-          </div>
+      <div class="hint">你还没有可访问的分组；仍然可以创建一把只带「允许创建知识库」权限的 Key。</div>
+    <?php endif; ?>
+    <form method="post" action="<?= e(u('keys')) ?>" class="form">
+      <?= csrf_field() ?>
+      <input type="hidden" name="action" value="create">
+      <label>名称
+        <input type="text" name="name" placeholder="例如：客服 Agent" maxlength="60">
+      </label>
+      <?php
+      /*
+       * 分级授权勾选（3.0.0）。
+       *
+       * 3.0.0 之前这里是平铺的 group_ids[] + 一对全局读/写开关。
+       * 现在改成树 + 每节点独立读写，语义见 app/views/_tree_pick.php 头注。
+       *
+       * 为什么把「读」也做成勾选而不是默认全选：Key 是给 Agent 用的，
+       * 范围越明确越好排查；而且勾选本身就是「这个 Agent 该看哪里」的说明。
+       */
+      ?>
+      <div class="field-group">
+        <div class="field-label">
+          授权范围
+          <span class="tiny muted">（勾库 = 含库里全部组和列；组下的「文档 / 问答」也能单独勾；右侧「写」独立勾）</span>
+        </div>
+        <div data-tree-pick-wrap>
           <div class="tree-pick" id="keyTreePick">
             <?php
             $pickNodes = $pickNodes ?? [];
-            $pickChecked = $pickChecked ?? [];
+            $pickChecked = [];
             $pickName = 'node';
             $pickGranted = $pickGranted ?? [];
             $pickCompact = false;
             $pickEntries = $pickEntries ?? [];
-            $pickEntryChecked = $pickEntryChecked ?? [];
+            $pickEntryChecked = [];
             $pickEntryName = 'entry';
             $pickEntryGranted = $pickEntryGranted ?? [];
             $pickEntryTotal = $pickEntryTotal ?? count($pickEntries);
@@ -200,32 +182,32 @@ $tipKey = '<p>Key 只显示一次明文，之后库里留加密副本，可随�
             ?>
           </div>
           <div class="pick-actions">
-            <button type="button" class="btn sm" id="pickAllWrite"
+            <button type="button" class="btn sm" data-pick-all-write
                     title="把你能写的节点和条目全部勾上读写">全部可写</button>
-            <button type="button" class="btn sm" id="pickClear">清空</button>
-            <span class="tiny muted" id="pickSummary">尚未勾选</span>
+            <button type="button" class="btn sm" data-pick-clear>清空</button>
+            <span class="tiny muted" data-pick-summary>尚未勾选</span>
           </div>
         </div>
-        <div class="hint">
-          写权限需要你本身在对应内容上有写权限；只勾了只读内容时，写入不会生效。
-          一个都不勾无法<?= !empty($editing) ? '保存' : '生成 Key' ?>。<br>
-          勾「组」等于勾这个组下的全部内容；如果只想放开组里的某一篇，就勾「组」里的那条条目——
-          两者可以混着来，比如「组1」+「组2 里的某篇文档」。
-        </div>
-        <label>有效期（留空为永久）
-          <input type="date" name="expires_at"
-                 value="<?= e(!empty($editing) && !empty($editing['expires_at']) ? substr((string)$editing['expires_at'], 0, 10) : '') ?>">
-        </label>
-        <?php if (!empty($editing)): ?>
-          <div class="pick-actions">
-            <button class="btn primary" type="submit">保存修改</button>
-            <a class="btn" href="<?= e(u('keys')) ?>">取消</a>
-          </div>
-        <?php else: ?>
-          <button class="btn primary" type="submit">生成 Key</button>
-        <?php endif; ?>
-      </form>
-    <?php endif; ?>
+      </div>
+      <div class="hint">
+        写权限需要你本身在对应内容上有写权限；只勾了只读内容时，写入不会生效。
+        一个都不勾时，仍可勾选下面「允许创建知识库」。<br>
+        勾「组」等于勾这个组下的全部内容；如果只想放开组里的某一篇，就勾「组」里的那条条目——
+        两者可以混着来，比如「组1」+「组2 里的某篇文档」。
+      </div>
+      <label class="check">
+        <input type="checkbox" name="can_create" value="1">
+        <span>允许这把 Key 创建新的知识库（顶级「库」）</span>
+      </label>
+      <div class="hint tiny muted">
+        勾选后 Agent 可通过 <code>POST /v1/groups</code>（或 MCP 工具 <code>kb_group_create</code>）新建知识库；
+        新建的库归你所有，并会自动授予这把 Key 该库的读写权限。不勾则完全不能建库。
+      </div>
+      <label>有效期（留空为永久）
+        <input type="date" name="expires_at">
+      </label>
+      <button class="btn primary" type="submit">生成 Key</button>
+    </form>
   </section>
 
   <section class="panel">
@@ -353,14 +335,21 @@ print(kb.search("库存清零", limit=3))</code></pre>
               ?>
             </td>
             <td>
-              <?= (int)$r['can_read'] ? '读' : '' ?><?= (int)$r['can_read'] && (int)$r['can_write'] ? ' + ' : '' ?><?= (int)$r['can_write'] ? '写' : '' ?>
+              <?php
+              $perms = [];
+              if ((int)$r['can_read'])  { $perms[] = '读'; }
+              if ((int)$r['can_write']) { $perms[] = '写'; }
+              if ((int)($r['can_create_group'] ?? 0) === 1) { $perms[] = '建库'; }
+              echo $perms ? e(implode(' + ', $perms)) : '<span class="tiny muted">—</span>';
+              ?>
             </td>
             <td><span class="pill <?= $state === '有效' ? 'ok' : 'off' ?>"><?= $state ?></span></td>
             <td class="tiny"><?= e($r['last_used_at'] ? human_date($r['last_used_at']) : '未使用') ?></td>
             <td class="tiny"><?= e(substr((string)$r['created_at'], 0, 10)) ?></td>
             <td class="right">
               <?php if ((int)$r['revoked'] === 0): ?>
-                <a class="link" href="<?= e(u('keys', ['edit' => (int)$r['id']]) . '#keyForm') ?>">编辑</a>
+                <a class="link" href="<?= e(u('keys', ['edit' => (int)$r['id']])) ?>"
+                   data-key-edit data-url="<?= e(u('key_edit_form', ['id' => (int)$r['id']])) ?>">编辑</a>
                 <form method="post" action="<?= e(u('keys')) ?>" class="inline-form"
                       onsubmit="return confirm('吊销后使用该 Key 的 Agent 会立刻失效，确定？')">
                   <?= csrf_field() ?>
@@ -377,3 +366,25 @@ print(kb.search("库存清零", limit=3))</code></pre>
     </div>
   <?php endif; ?>
 </section>
+
+<?php
+/*
+ * Key 编辑弹窗（3.1.3）。
+ *
+ * 点击列表「编辑」→ app.js 取 ?r=key_edit_form&id=ID 片段塞进这里（#keyEditBody）。
+ * 直接访问 ?r=keys&edit=ID 时，服务端已把同一片段预渲染进来并带 on 类——不开 JS 也能改。
+ */
+$editOpen = !empty($editCtx);
+$editTitle = $editOpen ? ('编辑 Key：' . (string)($editCtx['editing']['name'] ?? '')) : '编辑 Key';
+?>
+<div class="key-edit-mask<?= $editOpen ? ' on' : '' ?>" id="keyEditMask" aria-hidden="<?= $editOpen ? 'false' : 'true' ?>">
+  <div class="key-edit-box" role="dialog" aria-modal="true" aria-labelledby="keyEditTitle">
+    <div class="key-edit-head">
+      <b id="keyEditTitle" data-edit-title><?= e($editTitle) ?></b>
+      <button class="pay-x" type="button" data-modal-close aria-label="关闭">×</button>
+    </div>
+    <div class="key-edit-body" id="keyEditBody">
+      <?php if ($editOpen) { view('_key_edit_form', ['ctx' => $editCtx], false); } ?>
+    </div>
+  </div>
+</div>

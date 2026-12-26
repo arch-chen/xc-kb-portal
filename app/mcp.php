@@ -150,6 +150,22 @@ function mcp_tools(): array
             'annotations' => $ro,
         ],
         [
+            'name'        => 'kb_group_create',
+            'title'       => '创建新知识库',
+            'description' => '创建一个新的顶级知识库（库）。需要这把 Key 在「我的 API Key」里勾选了「允许创建知识库」。'
+                . '创建出来的库归当前用户所有，并会自动授予这把 Key 该库的读写权限，之后可以用 kb_upsert_qa（group_id 填返回的 id）往里写内容。'
+                . '只在用户明确要求「新建一个知识库 / 开一个库」时调用，不要自作主张建库。',
+            'inputSchema' => [
+                'type'       => 'object',
+                'properties' => [
+                    'name'        => ['type' => 'string', 'description' => '知识库名称，1~60 个字；完整名称会自动带上「用户昵称 · 」前缀'],
+                    'description' => ['type' => 'string', 'description' => '可选，一句话说明这个库收什么内容'],
+                ],
+                'required' => ['name'],
+            ],
+            'annotations' => ['readOnlyHint' => false, 'openWorldHint' => false, 'destructiveHint' => false],
+        ],
+        [
             'name'        => 'kb_upsert_qa',
             'title'       => '写入一条问答',
             'description' => '把用户确认过的结论存进知识库。按问题内容去重：同一个问题已存在时更新答案并升版本，不会产生重复条目。需要该 Key 有写权限。只在用户明确说「记下来 / 存进知识库」时调用，不要自动写入。'
@@ -213,10 +229,19 @@ function mcp_call_tool(string $name, array $args, array $caps, array $user): voi
 
     if ($name === 'kb_info') {
         $g = group_by_id($readGid);
+        $permBits = [];
+        if ($caps['read']) {
+            $permBits[] = '读';
+        }
+        if ($caps['write']) {
+            $permBits[] = '写';
+        }
+        if (caps_can_create_group($caps)) {
+            $permBits[] = '创建知识库';
+        }
         $text = "知识库：" . ($g['name'] ?? '（不存在）') . "\n"
             . '条目数：' . ($g ? group_entry_count($readGid) : 0) . "\n"
-            . '当前 Key 权限：' . ($caps['read'] ? '读' : '') . ($caps['read'] && $caps['write'] ? ' + ' : '')
-            . ($caps['write'] ? '写' : '') . "\n";
+            . '当前 Key 权限：' . ($permBits ? implode(' + ', $permBits) : '无') . "\n";
         // 绑了多个组时把清单列出来，否则 Agent 不知道还能往哪儿写
         // （用 access_ids：只写 Key 的可读集合为空，但可写组也得列出来）
         $accessIds = $caps['access_ids'] ?? $caps['group_ids'];
@@ -359,6 +384,21 @@ function mcp_call_tool(string $name, array $args, array $caps, array $user): voi
         mcp_tool_ok($text);
     }
 
+    if ($name === 'kb_group_create') {
+        if (!caps_can_create_group($caps)) {
+            mcp_tool_fail('这把 Key 没有创建知识库的权限。需要创建请到「我的 API Key」编辑这把 Key，勾选「允许创建知识库」。');
+        }
+        $gname = trim((string)($args['name'] ?? ''));
+        $gdesc = trim((string)($args['description'] ?? ''));
+        try {
+            $g = key_create_group($caps, $user, $gname, $gdesc);
+        } catch (Throwable $e) {
+            mcp_tool_fail('创建失败：' . $e->getMessage());
+        }
+        mcp_tool_ok('知识库已创建：id=' . (int)$g['id'] . '，名称「' . $g['name'] . '」。'
+            . '这把 Key 已自动获得该库的读写权限，可用 kb_upsert_qa 并传 group_id=' . (int)$g['id'] . ' 写入内容。');
+    }
+
     if ($name === 'kb_upsert_qa') {
         if (!$caps['write']) {
             mcp_tool_fail('这个 Key 是只读的，不能写入。需要写入请在「我的 API Key」里重建一个勾了「写入」的 Key。');
@@ -495,7 +535,7 @@ function mcp_handle(): void
     }
     [$key, $user] = $auth;
     $caps = key_caps($key, $user);
-    if (!$caps['read'] && !$caps['write']) {
+    if (!$caps['read'] && !$caps['write'] && empty($caps['create_group'])) {
         mcp_error($payload['id'] ?? null, -32003, '该 API Key 已失去此分组的权限，请重新授权');
     }
 
@@ -525,7 +565,8 @@ function mcp_handle(): void
                     'serverInfo'      => ['name' => 'kb-portal', 'title' => app_name(), 'version' => APP_VERSION],
                     'instructions'    => '这是「' . app_name() . '」知识库。回答业务问题前先用 kb_search 检索，'
                         . '基于返回内容作答并注明 [id:x]；找不到就直说知识库没有，不要编。'
-                        . ($caps['write'] ? '用户明确要求记录结论时，可用 kb_upsert_qa 写入。' : '当前为只读权限，不能写入。'),
+                        . ($caps['write'] ? '用户明确要求记录结论时，可用 kb_upsert_qa 写入。' : '当前为只读权限，不能写入。')
+                        . (!empty($caps['create_group']) ? '用户明确要求新建知识库时，可用 kb_group_create。' : ''),
                 ]];
                 break;
 

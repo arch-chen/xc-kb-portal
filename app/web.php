@@ -1011,6 +1011,202 @@ function ctrl_docs(): void
 
 /* ---------------- 我的 API Key ---------------- */
 
+/**
+ * 「我的 API Key」页面可勾选的范围（3.0.0；3.1.3 抽成函数供编辑弹窗复用）。
+ *
+ * 用 visible_groups() 而不是 my_groups()：后者会把「只有一个后代被授权」
+ * 的祖先补成路径容器（__access=false），在勾选框里显示出来只会让人以为
+ * 可以勾——勾了也没有权限（后端会剔掉）。visible_groups() 是「真的有权限」。
+ *
+ * 条目只取最近更新的 300 条：一个库几千条全铺进 DOM 会让页面变成几 MB。
+ * 编辑已有 Key 时若有更早的已授权条目，由 key_edit_page_data() 补回。
+ */
+function key_pick_page_data(int $uid): array
+{
+    $groups = visible_groups($uid);
+    $perms = [];
+    foreach ($groups as $g) {
+        $perms[(int)$g['id']] = group_perm($uid, (int)$g['id']);
+    }
+
+    $pickNodes = [];
+    $pickGranted = [];
+    foreach ($groups as $g) {
+        $gid = (int)$g['id'];
+        $p = $perms[$gid] ?? ['read' => false, 'write' => false];
+        if (!$p['read'] && !$p['write']) {
+            continue;
+        }
+        $pickNodes[] = $g;
+        $pickGranted[$gid] = ['read' => (bool)$p['read'], 'write' => (bool)$p['write']];
+    }
+    usort($pickNodes, static fn($a, $b) => strcmp((string)($a['path'] ?? ''), (string)($b['path'] ?? '')));
+
+    $pickEntries = [];
+    $pickEntryGranted = [];
+    $pickEntryTotal = 0;
+    $pickableGids = array_map(static fn($n) => (int)$n['id'], $pickNodes);
+    if ($pickableGids) {
+        $gin = implode(',', array_fill(0, count($pickableGids), '?'));
+        try {
+            $pickEntryTotal = (int)val(
+                'SELECT COUNT(*) FROM ' . tbl('entries') . ' WHERE status = 1 AND group_id IN (' . $gin . ')',
+                $pickableGids,
+                0
+            );
+            $pickEntries = all(
+                'SELECT id, group_id, kind, title, question FROM ' . tbl('entries')
+                . ' WHERE status = 1 AND group_id IN (' . $gin . ')'
+                . ' ORDER BY updated_at DESC, id DESC LIMIT 300',
+                $pickableGids
+            );
+        } catch (Throwable $e) {
+            $pickEntries = [];
+        }
+    }
+    /*
+     * 条目自己的读写权限 = 它所在分组的权限。
+     * 条目没有独立的 ACL，所以这里直接把 group_perm 的结果按条目铺开，
+     * 供模板判断禁用态。
+     */
+    foreach ($pickEntries as $en) {
+        $gid = (int)$en['group_id'];
+        $p = $perms[$gid] ?? group_perm($uid, $gid);
+        if (!$p['read'] && !$p['write']) {
+            continue;
+        }
+        $pickEntryGranted[(int)$en['id']] = ['read' => (bool)$p['read'], 'write' => (bool)$p['write']];
+    }
+
+    return [
+        'groups'           => $groups,
+        'perms'            => $perms,
+        'pickNodes'        => $pickNodes,
+        'pickGranted'      => $pickGranted,
+        'pickEntries'      => $pickEntries,
+        'pickEntryGranted' => $pickEntryGranted,
+        'pickEntryTotal'   => $pickEntryTotal,
+        'pickableGids'     => $pickableGids,
+    ];
+}
+
+/**
+ * 编辑已有 Key 的回显数据（3.1.2；3.1.3 供弹窗表单与整页兜底共用）。
+ *
+ * 回显值来自 key_bindings() / key_entry_bindings()，与 API 判定同源——
+ * 不能另外按 api_key_groups 直查，否则迁移兜底形态的老 Key 会显示成空的。
+ * 同时把「已授权但不在最近 300 条里」的条目补回勾选列表，否则它在表单里
+ * 看不到，保存时会被静默移除；已失去权限的节点/条目计数用于提示。
+ */
+function key_edit_page_data(int $uid, array $er): array
+{
+    $pc = key_pick_page_data($uid);
+    $perms = $pc['perms'];
+    $pickableGids = $pc['pickableGids'];
+    $pickEntries = $pc['pickEntries'];
+    $pickEntryGranted = $pc['pickEntryGranted'];
+
+    $pickChecked = [];
+    $pickEntryChecked = [];
+    $editNote = '';
+    $writeOnly = false;
+    foreach (key_bindings($er) as $gid => $b) {
+        $gid = (int)$gid;
+        if (!empty($b['write']) && empty($b['read'])) {
+            $writeOnly = true;
+        }
+        // 勾选界面里「写」自动包含「读」：只写绑定按读写回显，保存前用户能看到
+        $pickChecked[$gid] = [
+            'read'  => !empty($b['read']) || !empty($b['write']),
+            'write' => !empty($b['write']),
+        ];
+    }
+    foreach (key_entry_bindings($er) as $eid => $b) {
+        $pickEntryChecked[(int)$eid] = [
+            'read'  => true,
+            'write' => !empty($b['write']),
+        ];
+    }
+    if ($writeOnly) {
+        $editNote = '原 Key 含「只写」授权：勾选界面里写权限自动包含读，保存后会按勾选结果显示（即同时可读）。';
+    }
+
+    $editLostNodes = 0;
+    $editLostEntries = 0;
+    $haveNodeIds = [];
+    foreach ($pc['pickNodes'] as $pn) {
+        $haveNodeIds[(int)$pn['id']] = true;
+    }
+    foreach (array_keys($pickChecked) as $gid) {
+        if (!isset($haveNodeIds[(int)$gid])) {
+            $editLostNodes++;
+        }
+    }
+    if ($pickEntryChecked) {
+        $listedEntries = [];
+        foreach ($pickEntries as $en) {
+            $listedEntries[(int)$en['id']] = true;
+        }
+        $missingEntries = [];
+        foreach (array_keys($pickEntryChecked) as $eid) {
+            if (!isset($listedEntries[(int)$eid])) {
+                $missingEntries[] = (int)$eid;
+            }
+        }
+        if ($missingEntries) {
+            $ph = implode(',', array_fill(0, count($missingEntries), '?'));
+            $rowsMissing = [];
+            try {
+                $rowsMissing = all(
+                    'SELECT id, group_id, kind, title, question FROM ' . tbl('entries')
+                    . ' WHERE status = 1 AND id IN (' . $ph . ')',
+                    $missingEntries
+                );
+            } catch (Throwable $e) {
+                $rowsMissing = [];
+            }
+            $foundMissing = [];
+            foreach ($rowsMissing as $en) {
+                $eid = (int)$en['id'];
+                $foundMissing[$eid] = true;
+                $gid = (int)$en['group_id'];
+                if (!in_array($gid, $pickableGids, true)) {
+                    $editLostEntries++;
+                    continue;
+                }
+                $p = $perms[$gid] ?? group_perm($uid, $gid);
+                if (!$p['read'] && !$p['write']) {
+                    $editLostEntries++;
+                    continue;
+                }
+                $pickEntries[] = $en;
+                $pickEntryGranted[$eid] = ['read' => (bool)$p['read'], 'write' => (bool)$p['write']];
+            }
+            // 已被删除 / 已下架的条目也算「保存后会被移除」
+            foreach ($missingEntries as $eid) {
+                if (!isset($foundMissing[$eid])) {
+                    $editLostEntries++;
+                }
+            }
+        }
+    }
+
+    return [
+        'editing'         => $er,
+        'pickNodes'       => $pc['pickNodes'],
+        'pickGranted'     => $pc['pickGranted'],
+        'pickEntries'     => $pickEntries,
+        'pickEntryGranted' => $pickEntryGranted,
+        'pickEntryTotal'  => $pc['pickEntryTotal'],
+        'pickChecked'     => $pickChecked,
+        'pickEntryChecked' => $pickEntryChecked,
+        'editNote'        => $editNote,
+        'editLostNodes'   => $editLostNodes,
+        'editLostEntries' => $editLostEntries,
+        'editCanCreate'   => (int)($er['can_create_group'] ?? 0) === 1,
+    ];
+}
+
 function ctrl_keys(): void
 {
     $u = require_login();
@@ -1036,9 +1232,10 @@ function ctrl_keys(): void
             $grant = key_grant_from_post($uid);
             $okNodes = $grant['nodes'];
             $okEntries = $grant['entries'];
-            if (!$okNodes && !$okEntries) {
+            $canCreate = post('can_create') === '1';
+            if (!$okNodes && !$okEntries && !$canCreate) {
                 flash($grant['picked'] === 0
-                    ? '请至少勾选一个库、组、列，或单独勾一条内容'
+                    ? '请至少勾选一个库、组、列或一条内容，或勾选「允许创建知识库」'
                     : '你没有所选内容的权限', 'err');
                 redirect(u('keys'));
             }
@@ -1047,6 +1244,7 @@ function ctrl_keys(): void
             // 有勾「写」但全被降成只读时，要说清原因，否则用户以为勾选坏了
             $askedWrite = $grant['askedWrite'];
             $gotWrite = $grant['gotWrite'];
+            $hasScope = (bool)($okNodes || $okEntries);
 
             $exp = post('expires_at');
             if ($exp !== '' && !preg_match('/^\d{4}-\d{2}-\d{2}$/', $exp)) {
@@ -1057,10 +1255,11 @@ function ctrl_keys(): void
                     $uid,
                     post('name'),
                     array_values($okNodes),
-                    true,
+                    $hasScope,
                     $gotWrite,
                     $exp !== '' ? $exp . ' 23:59:59' : null,
-                    array_values($okEntries)
+                    array_values($okEntries),
+                    $canCreate
                 );
             } catch (Throwable $e) {
                 flash('生成失败：' . $e->getMessage(), 'err');
@@ -1069,11 +1268,15 @@ function ctrl_keys(): void
             $_SESSION['new_key'] = $r['key'];
             audit('create_api_key', 'id=' . $r['id'] . ' nodes=' . implode(',', array_keys($okNodes))
                 . ' entries=' . implode(',', array_keys($okEntries))
+                . ' create=' . ($canCreate ? 1 : 0)
                 . ' write=' . implode(',', array_map(
                     static fn($n) => (int)$n['id'],
                     array_filter($okNodes, static fn($n) => $n['write'])
                 )));
             $msg = 'API Key 已创建，之后随时可以在本页查看完整 Key';
+            if ($canCreate) {
+                $msg .= '（已允许创建新知识库）';
+            }
             if ($denied > 0) {
                 $msg .= '（有 ' . $denied . ' 个节点因你没有权限已跳过）';
             }
@@ -1107,9 +1310,10 @@ function ctrl_keys(): void
             $grant = key_grant_from_post($uid);
             $okNodes = $grant['nodes'];
             $okEntries = $grant['entries'];
-            if (!$okNodes && !$okEntries) {
+            $canCreate = post('can_create') === '1';
+            if (!$okNodes && !$okEntries && !$canCreate) {
                 flash($grant['picked'] === 0
-                    ? '请至少勾选一个库、组、列，或单独勾一条内容'
+                    ? '请至少勾选一个库、组、列或一条内容，或勾选「允许创建知识库」'
                     : '你没有所选内容的权限', 'err');
                 redirect(u('keys', ['edit' => $kid]));
             }
@@ -1127,7 +1331,8 @@ function ctrl_keys(): void
                     $name,
                     array_values($okNodes),
                     array_values($okEntries),
-                    $exp !== '' ? $exp . ' 23:59:59' : null
+                    $exp !== '' ? $exp . ' 23:59:59' : null,
+                    $canCreate
                 );
             } catch (Throwable $e) {
                 flash('保存失败：' . $e->getMessage(), 'err');
@@ -1136,11 +1341,15 @@ function ctrl_keys(): void
             audit('update_api_key', 'id=' . $kid
                 . ' nodes=' . implode(',', array_keys($okNodes))
                 . ' entries=' . implode(',', array_keys($okEntries))
+                . ' create=' . ($canCreate ? 1 : 0)
                 . ' write=' . implode(',', array_map(
                     static fn($n) => (int)$n['id'],
                     array_filter($okNodes, static fn($n) => !empty($n['write']))
                 )));
             $msg = 'Key 授权已更新，明文不变，已接入的 Agent 无需改配置';
+            if ($canCreate) {
+                $msg .= '；已允许创建新知识库';
+            }
             if ($grant['denied'] > 0) {
                 $msg .= '（有 ' . $grant['denied'] . ' 个节点因你没有权限已跳过）';
             }
@@ -1169,18 +1378,13 @@ function ctrl_keys(): void
     unset($_SESSION['new_key']);
 
     /*
-     * 3.1.2：编辑已有 Key（?r=keys&edit=ID）。
+     * 3.1.3：编辑已有 Key（?r=keys&edit=ID）改为弹窗。
      *
-     * 只能编辑本人创建、未吊销的 Key；表单与「新建 Key」共用同一套树形勾选。
-     * 回显值来自 key_bindings() / key_entry_bindings()，与 API 判定同源——
-     * 不能另外按 api_key_groups 直查，否则迁移兜底形态的老 Key 会显示成空的。
+     * 点击列表里的「编辑」由前端异步取 ?r=key_edit_form&id=ID 的片段填进弹窗，
+     * 不刷新整页；整页访问带 edit 参数时直接把弹窗预打开（无 JS 兜底）。
+     * 只能编辑本人创建、未吊销的 Key。
      */
-    $editing = null;
-    $pickChecked = [];
-    $pickEntryChecked = [];
-    $editNote = '';
-    $editLostNodes = 0;
-    $editLostEntries = 0;
+    $editCtx = null;
     $editId = (int)get_q('edit');
     if ($editId > 0) {
         $er = one('SELECT * FROM ' . tbl('api_keys') . ' WHERE id = ? AND user_id = ?', [$editId, $uid]);
@@ -1192,173 +1396,17 @@ function ctrl_keys(): void
             flash('已吊销的 Key 不能编辑', 'err');
             redirect(u('keys'));
         }
-        $editing = $er;
-        $writeOnly = false;
-        foreach (key_bindings($er) as $gid => $b) {
-            $gid = (int)$gid;
-            if (!empty($b['write']) && empty($b['read'])) {
-                $writeOnly = true;
-            }
-            // 勾选界面里「写」自动包含「读」：只写绑定按读写回显，保存前用户能看到
-            $pickChecked[$gid] = [
-                'read'  => !empty($b['read']) || !empty($b['write']),
-                'write' => !empty($b['write']),
-            ];
-        }
-        foreach (key_entry_bindings($er) as $eid => $b) {
-            $pickEntryChecked[(int)$eid] = [
-                'read'  => true,
-                'write' => !empty($b['write']),
-            ];
-        }
-        if ($writeOnly) {
-            $editNote = '原 Key 含「只写」授权：勾选界面里写权限自动包含读，保存后会按勾选结果显示（即同时可读）。';
-        }
+        $editCtx = key_edit_page_data($uid, $er);
     }
 
     $rows = all('SELECT k.*, g.name AS group_name, g.slug AS group_slug
                  FROM ' . tbl('api_keys') . ' k
                  LEFT JOIN ' . tbl('groups') . ' g ON g.id = k.group_id
                  WHERE k.user_id = ? ORDER BY k.id DESC', [$uid]);
-    $groups = visible_groups($uid);
-    $perms = [];
-    foreach ($groups as $g) {
-        $perms[(int)$g['id']] = group_perm($uid, (int)$g['id']);
-    }
-
-    /**
-     * 3.0.0：可授权的节点树。
-     *
-     * 用 visible_groups() 而不是 my_groups()：后者会把「只有一个后代被授权」
-     * 的祖先补成路径容器（__access=false），在勾选框里显示出来只会让人以为
-     * 可以勾——勾了也没有权限（后端会剔掉）。visible_groups() 是「真的有权限」。
-     *
-     * 按 path 排序交给树渲染，深度优先天然正确。
-     */
-    $pickNodes = [];
-    $pickGranted = [];
-    foreach ($groups as $g) {
-        $gid = (int)$g['id'];
-        $p = $perms[$gid] ?? ['read' => false, 'write' => false];
-        if (!$p['read'] && !$p['write']) {
-            continue;
-        }
-        $pickNodes[] = $g;
-        $pickGranted[$gid] = ['read' => (bool)$p['read'], 'write' => (bool)$p['write']];
-    }
-    usort($pickNodes, static fn($a, $b) => strcmp((string)($a['path'] ?? ''), (string)($b['path'] ?? '')));
-
-    /*
-     * 可勾选的条目（3.0.0）。
-     *
-     * 只取「用户有权限的节点下的条目」，且**限量**：
-     * 一个库几千条，全铺进 DOM 会让这个页面变成几 MB、浏览器卡死。
-     * 取最近更新的 300 条，够覆盖「想单独放开某一篇规范」这种真实场景；
-     * 真正的批量授权走组级勾选（勾组=组下全部），不需要逐条勾。
-     *
-     * 为什么要带 kind 和标题：勾选列表里只显示 "#1234" 谁也认不出是哪条。
-     *
-     * 用 updated_at DESC 而不是 id DESC：用户要找的通常是「最近整理的那份文档」。
-     */
-    $pickEntries = [];
-    $pickEntryGranted = [];
-    $pickEntryTotal = 0;
-    $pickableGids = array_map(static fn($n) => (int)$n['id'], $pickNodes);
-    if ($pickableGids) {
-        $gin = implode(',', array_fill(0, count($pickableGids), '?'));
-        try {
-            $pickEntryTotal = (int)val(
-                'SELECT COUNT(*) FROM ' . tbl('entries') . ' WHERE status = 1 AND group_id IN (' . $gin . ')',
-                $pickableGids,
-                0
-            );
-            $pickEntries = all(
-                'SELECT id, group_id, kind, title, question FROM ' . tbl('entries')
-                . ' WHERE status = 1 AND group_id IN (' . $gin . ')'
-                . ' ORDER BY updated_at DESC, id DESC LIMIT 300',
-                $pickableGids
-            );
-        } catch (Throwable $e) {
-            $pickEntries = [];
-        }
-    }
-    /*
-     * 条目自己的读写权限 = 它所在分组的权限。
-     * 条目没有独立的 ACL（那是附件和条目本身，不是权限体系），
-     * 所以这里直接把 group_perm 的结果按条目铺开，供模板判断禁用态。
-     */
-    foreach ($pickEntries as $en) {
-        $gid = (int)$en['group_id'];
-        $p = $perms[$gid] ?? group_perm($uid, $gid);
-        if (!$p['read'] && !$p['write']) {
-            continue;
-        }
-        $pickEntryGranted[(int)$en['id']] = ['read' => (bool)$p['read'], 'write' => (bool)$p['write']];
-    }
-    /*
-     * 3.1.2：编辑已有 Key 时，把「已授权但不在最近 300 条里」的条目补回勾选列表，
-     * 否则它在表单里看不到，保存时会被静默移除。同时统计原授权里已失去权限的
-     * 节点 / 条目，在编辑面板提示「保存后会被移除」。
-     */
-    if ($editing) {
-        $haveNodeIds = [];
-        foreach ($pickNodes as $pn) {
-            $haveNodeIds[(int)$pn['id']] = true;
-        }
-        foreach (array_keys($pickChecked) as $gid) {
-            if (!isset($haveNodeIds[(int)$gid])) {
-                $editLostNodes++;
-            }
-        }
-        if ($pickEntryChecked) {
-            $listedEntries = [];
-            foreach ($pickEntries as $en) {
-                $listedEntries[(int)$en['id']] = true;
-            }
-            $missingEntries = [];
-            foreach (array_keys($pickEntryChecked) as $eid) {
-                if (!isset($listedEntries[(int)$eid])) {
-                    $missingEntries[] = (int)$eid;
-                }
-            }
-            if ($missingEntries) {
-                $ph = implode(',', array_fill(0, count($missingEntries), '?'));
-                $rowsMissing = [];
-                try {
-                    $rowsMissing = all(
-                        'SELECT id, group_id, kind, title, question FROM ' . tbl('entries')
-                        . ' WHERE status = 1 AND id IN (' . $ph . ')',
-                        $missingEntries
-                    );
-                } catch (Throwable $e) {
-                    $rowsMissing = [];
-                }
-                $foundMissing = [];
-                foreach ($rowsMissing as $en) {
-                    $eid = (int)$en['id'];
-                    $foundMissing[$eid] = true;
-                    $gid = (int)$en['group_id'];
-                    if (!in_array($gid, $pickableGids, true)) {
-                        $editLostEntries++;
-                        continue;
-                    }
-                    $p = $perms[$gid] ?? group_perm($uid, $gid);
-                    if (!$p['read'] && !$p['write']) {
-                        $editLostEntries++;
-                        continue;
-                    }
-                    $pickEntries[] = $en;
-                    $pickEntryGranted[$eid] = ['read' => (bool)$p['read'], 'write' => (bool)$p['write']];
-                }
-                // 已被删除 / 已下架的条目也算「保存后会被移除」
-                foreach ($missingEntries as $eid) {
-                    if (!isset($foundMissing[$eid])) {
-                        $editLostEntries++;
-                    }
-                }
-            }
-        }
-    }
+    // 可勾选范围（新建表单 + 编辑弹窗共用同一份计算）
+    $pickCtx = key_pick_page_data($uid);
+    $groups = $pickCtx['groups'];
+    $perms = $pickCtx['perms'];
     /*
      * 每把 Key 的分组清单（2.8.2）。
      *
@@ -1430,13 +1478,39 @@ function ctrl_keys(): void
         'perms' => $perms, 'newKey' => $newKey,
         'bindByKey' => $bindByKey, 'groupNames' => $groupNames,
         'entryByKey' => $entryByKey, 'entryLabels' => $entryLabels,
-        'pickNodes' => $pickNodes, 'pickGranted' => $pickGranted,
-        'pickEntries' => $pickEntries, 'pickEntryGranted' => $pickEntryGranted,
-        'pickEntryTotal' => $pickEntryTotal,
-        'editing' => $editing, 'pickChecked' => $pickChecked,
-        'pickEntryChecked' => $pickEntryChecked, 'editNote' => $editNote,
-        'editLostNodes' => $editLostNodes, 'editLostEntries' => $editLostEntries,
+        'pickNodes' => $pickCtx['pickNodes'], 'pickGranted' => $pickCtx['pickGranted'],
+        'pickEntries' => $pickCtx['pickEntries'], 'pickEntryGranted' => $pickCtx['pickEntryGranted'],
+        'pickEntryTotal' => $pickCtx['pickEntryTotal'],
+        'editCtx' => $editCtx,
     ]);
+}
+
+/**
+ * 编辑 Key 弹窗的表单片段（3.1.3）。
+ *
+ * 点击列表里的「编辑」时前端 fetch 这个地址，把返回的 HTML 塞进弹窗；
+ * 只输出表单片段（不带 layout），回显/权限校验与整页编辑完全相同。
+ * 失败返回 JSON 错误（401/403/404），前端在弹窗里直接显示原因。
+ */
+function ctrl_key_edit_form(): void
+{
+    header('Cache-Control: no-store');
+    $u = current_user();
+    if (!$u) {
+        json_out(['ok' => false, 'error' => ['code' => 'unauthorized', 'message' => '请先登录']], 401);
+    }
+    $uid = (int)$u['id'];
+    $kid = (int)get_q('id');
+    $er = $kid > 0
+        ? one('SELECT * FROM ' . tbl('api_keys') . ' WHERE id = ? AND user_id = ?', [$kid, $uid])
+        : null;
+    if (!$er) {
+        json_out(['ok' => false, 'error' => ['code' => 'not_found', 'message' => 'Key 不存在或不是你的，无法编辑']], 404);
+    }
+    if ((int)$er['revoked'] === 1) {
+        json_out(['ok' => false, 'error' => ['code' => 'revoked', 'message' => '已吊销的 Key 不能编辑']], 403);
+    }
+    view('_key_edit_form', ['ctx' => key_edit_page_data($uid, $er)], false);
 }
 
 /**

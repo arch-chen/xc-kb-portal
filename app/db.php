@@ -313,6 +313,7 @@ function schema_install(bool $fresh = false): void
         group_id $INT NOT NULL,
         can_read $TINY NOT NULL DEFAULT 1,
         can_write $TINY NOT NULL DEFAULT 0,
+        can_create_group $TINY NOT NULL DEFAULT 0,
         expires_at $DT NULL,
         last_used_at $DT NULL,
         revoked $TINY NOT NULL DEFAULT 0,

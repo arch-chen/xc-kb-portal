@@ -303,6 +303,12 @@ $ep = function (string $method, string $path, string $desc, string $anchor, arra
       $ep('GET', '/v1/groups', 'Key 绑定的分组（只返回一个，不给越界想象空间）。', 'ep-groups',
           [], 'curl -s -H "Authorization: Bearer $KB_KEY" "' . $api . '/v1/groups"');
 
+      $ep('POST', '/v1/groups', '新建一个顶级知识库（库）。需要这把 Key 在「我的 API Key」里勾选了<b>允许创建知识库</b>；新库归你所有，并自动授予这把 Key 读写权限，随后可用返回的 <code>id</code> 作为 <code>group_id</code> 写入内容。', 'ep-groups-create', [
+          ['name', 'string', true, '知识库名称，1~60 个字；完整名称会自动加上「昵称 · 」前缀。'],
+          ['description', 'string', false, '可选，一句话说明这个库收什么内容（最多 480 字）。'],
+      ], 'curl -s -X POST -H "Authorization: Bearer $KB_KEY" -H "Content-Type: application/json" \\' . "\n"
+          . '  -d \'{"name":"客服 FAQ","description":"客服团队常用问答"}\' "' . $api . '/v1/groups"');
+
       $ep('GET', '/v1/search', '中文全文检索。命中结果额外带 <code>score</code>（相关度）和 <code>snippet</code>（高亮片段）。问题长或含特殊字符时用 POST 更稳。', 'ep-search', [
           ['q', 'string', true, '检索词，或一整句自然语言问题。GET 用 <code>q</code>，POST 也可以用 <code>query</code>。'],
           ['limit', 'int', false, '返回条数，1~50，默认 10。'],
@@ -520,6 +526,7 @@ $ep = function (string $method, string $path, string $desc, string $anchor, arra
             <tr><td><code>kb_changes</code></td><td>读</td><td>增量变更。<code>since</code> 用上次的 <code>next_since</code>；<code>limit</code> 1~200（默认 100）。</td></tr>
             <tr><td><code>kb_info</code></td><td>读</td><td>当前连的是哪个库、多少条、有没有写权限。</td></tr>
             <tr><td><code>kb_upsert_qa</code></td><td>写</td><td>存结论。<code>question</code>、<code>body</code> 必填，<code>title</code>、<code>source</code> 可选。按问题去重。</td></tr>
+            <tr><td><code>kb_group_create</code></td><td>建库</td><td>新建一个顶级知识库（库）。<code>name</code> 必填（1~60 字），<code>description</code> 可选。需要这把 Key 在「我的 API Key」里勾选了<b>允许创建知识库</b>；新库归当前用户所有，并自动授予这把 Key 读写。</td></tr>
           </tbody>
         </table>
       </div>
@@ -809,6 +816,7 @@ while True:
         <table class="table">
           <thead><tr><th style="width:90px">版本</th><th>变更</th></tr></thead>
           <tbody>
+            <tr><td><code>3.1.3</code></td><td><b>API Key 可创建新知识库</b> + <b>编辑 Key 改为弹窗</b>。①「我的 API Key」里点「编辑」不再跳整页，而是弹出弹窗，在弹窗里直接勾选这把 Key 能读写的库 / 组 / 列和单条内容（读、写分别勾）；直接访问 <code>?r=keys&amp;edit=ID</code> 仍会把同一表单预渲染进弹窗（无 JS 兜底）。② 新建与编辑表单都新增<b>「允许这把 Key 创建新的知识库」</b>开关（独立于读写权限，可以一个节点都不勾、只开这一项）：勾上后 Agent 可用 <code>POST /v1/groups</code> 或 MCP 工具 <code>kb_group_create</code> 新建顶级「库」，新库归你所有并自动授予这把 Key 读写；未勾则一律 403 / 工具拒绝。<code>GET /v1/me</code> 的 <code>scopes</code> 新增 <code>create_group</code>。需要迁移：<code>api_keys</code> 表新增 <code>can_create_group</code> 列（老 Key 默认 0）。</td></tr>
             <tr><td><code>3.1.2</code></td><td>用户端「我的 API Key」支持<b>编辑已有 Key</b>：列表里每把未吊销的 Key 都有「编辑」入口，可改<b>名称、有效期、能读写的库 / 组 / 列</b>，以及单独勾选的<b>条目白名单</b>（读、写分别勾）。表单与新建共用同一套树形勾选，保存时按你自身的权限校验：没权限的节点 / 条目会被剔除并提示，在无写权限的库上勾「写」会自动降级为只读。<b>Key 明文不变</b>，已接入的 Agent 不需要改配置，保存后新权限立刻生效（搜索 / REST / MCP 同步按新范围判定）。同时修正老限制：<b>只勾一条内容（不勾任何库 / 组 / 列）现在也能创建 Key</b>。不涉及表结构变更，升级无需迁移。</td></tr>
             <tr><td><code>3.1.1</code></td><td>修 3.0.0 分级授权留下的 5 个权限 / 索引问题 + 补上分级授权回归测试。<b>① 只写 Key 被误升为可读</b>：纯 int 形状创建的只写 Key（<code>can_read=0, can_write=1</code>）签发时被「能写必然能读」顺手把读标记也写成 1，搜索 / 列表 / 读单条全放行；现在只有 3.0.0 界面数组形状才自动补读，老「只写 Key」语义恢复。<b>② 单条白名单 Key 越权</b>：只绑一条内容的 Key 不写节点连接表，<code>key_bindings()</code> 把空的连接表当成「迁移没跑完的老站」，拿占位 <code>group_id</code>（条目所在分组）兜底 → 整组可读；现在有 <code>api_key_entries</code> 白名单的记录不再走占位兜底。<b>③ 默认写入绕过节点写权限</b>：多节点混合读写 Key（如库只读 + 子列可写）不指定 <code>group_id</code> 时，REST 写入 / 附件上传 / MCP <code>kb_upsert_qa</code> 默认落到只读的主节点；现统一取「主节点可写则主节点，否则第一个可写节点」。<b>④ 删除条目未清向量</b>：<code>DELETE /v1/entries/{id}</code> 补上清 <code>entry_vectors</code>，不再留死向量。<b>⑤ 只写 Key 看不到可写组</b>：<code>/v1/me</code>、<code>/v1/groups</code>、MCP <code>kb_info</code> 改为列出可读 ∪ 可写节点，只写 Key 的每组标记为 <code>read=false, write=true</code>。地址与 API 结构不变（仅修正行为）。</td></tr>
             <tr><td><code>3.1.0</code></td><td>新增<b>向量语义检索</b>：搜索从「二字组关键词」升级为<b>关键词 + 语义混合检索</b>。<b>① 存储与检索</b>：向量落在同库 <code>entry_vectors</code> 表（SQLite / MySQL 都行），打分在 PHP 里做余弦相似度，不依赖任何外部向量库或扩展；语义召回只作用于<b>当前权限范围内的候选</b>，不会越权。<b>② 混合排序</b>：<code>最终分 = 关键词分×(1-权重) + 语义分×权重</code>，权重、最低相似度可在后台调；关键词 0 命中时也能靠语义召回。语义召回是叠加在关键词之上的——搜索找不到的没有，语义相近的能被找回来。<b>③ 后台配置</b>：管理后台新增「<b>向量检索</b>」页——接口地址、模型名、API Key（加密存储）、协议（自动 / OpenAI 兼容 / Ollama）、超时、权重、最低相似度、建索引取多少字；带<b>测试连接</b>、<b>重建索引</b>（分批串行、有进度条，中途停了可续建）、<b>清空</b>。<b>④ 默认关闭</b>：升级后 <code>vec_enabled=0</code>，行为与旧版完全一致；没配接口 / 索引没建完 / 接口超时或报错 / 换了模型或接口地址（旧向量自动作废）时，都<b>静默退回纯关键词</b>，绝不报错、不会 0 结果。<b>⑤ 同步</b>：条目保存 / 更新自动生成向量，删除或分组迁移（移走）同步清掉向量。不开向量照样用，开了就更快找到「换个说法也能搜到」的答案。</td></tr>

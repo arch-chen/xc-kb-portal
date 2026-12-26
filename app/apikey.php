@@ -270,8 +270,12 @@ function key_caps(array $key, array $user): array
     $accessIds = array_values(array_unique(array_merge($readIds, $writeIds)));
     sort($accessIds);
 
+    // 3.1.3：允许创建新知识库（独立开关，不依赖是否绑定了节点/条目）
+    $canCreateGroup = (int)($key['can_create_group'] ?? 0) === 1;
+
     return [
         // 主节点：优先取「勾选且有读权限」的第一个
+        'key_id'         => (int)($key['id'] ?? 0),
         'group_id'       => $boundReadIds[0] ?? ($boundWriteIds[0] ?? (int)($key['group_id'] ?? 0)),
         'group_ids'      => $readIds,          // 展开后（搜索用）
         'access_ids'     => $accessIds,        // 可读 ∪ 可写（展示用）
@@ -286,6 +290,7 @@ function key_caps(array $key, array $user): array
         'bound_entry_ids' => array_keys($entryBind),
         'read'           => $keyRead && ($readIds !== [] || $readEntryIds !== []),
         'write'          => $keyWrite && ($writeIds !== [] || $writeEntryIds !== []),
+        'create_group'   => $canCreateGroup,
         'user_id'        => $uid,
         'is_admin'       => is_admin($user),
     ];
@@ -301,6 +306,124 @@ function caps_can_read(array $caps, int $groupId): bool
 function caps_can_write(array $caps, int $groupId): bool
 {
     return $groupId > 0 && in_array($groupId, $caps['write_ids'] ?? [], true);
+}
+
+/** 这把 Key 能不能创建新知识库（3.1.3） */
+function caps_can_create_group(array $caps): bool
+{
+    return !empty($caps['create_group']);
+}
+
+/**
+ * 用 API Key 创建一个新的顶级知识库（库）（3.1.3）。
+ *
+ * 语义与用户端「新建知识库」一致：归当前用户所有（owner_id），自动给用户
+ * 写一条 group_user 读写成员关系；名称带上「昵称 · 」前缀，方便管理员认领。
+ *
+ * 额外的一步：把新库以读写方式绑定到**创建它的这把 Key**（api_key_groups），
+ * 并打开 Key 的读写总闸，主分组为 0 时顺手设为新库。
+ * 理由：Agent 的典型流程是「建一个库 → 往里写内容」；如果不自动绑定，
+ * 它建完库自己却写不进去，用户还得回后台编辑 Key 勾上新库——那等于
+ * 「创建知识库」这个动作只完成了一半。
+ *
+ * 只绑定当前这把 Key，不触碰该用户的其他 Key（最小权限）。
+ *
+ * @throws RuntimeException 名称非法、同级重名、Key 无创建权限
+ */
+function key_create_group(array $caps, array $user, string $name, string $description = ''): array
+{
+    if (!caps_can_create_group($caps)) {
+        throw new RuntimeException('这把 API Key 没有创建知识库的权限');
+    }
+    $uid = (int)($user['id'] ?? 0);
+    if ($uid <= 0) {
+        throw new RuntimeException('用户不存在');
+    }
+    $name = nick_clean($name);
+    if ($name === '') {
+        throw new RuntimeException('知识库名称不能为空');
+    }
+    if (mb_strlen($name, 'UTF-8') > 60) {
+        throw new RuntimeException('知识库名称不能超过 60 个字');
+    }
+    $description = nick_clean($description);
+    if (mb_strlen($description, 'UTF-8') > 480) {
+        $description = mb_substr($description, 0, 480, 'UTF-8');
+    }
+
+    $full = nick_group_name(nick_of($user), $name);
+    $gid = tree_create([
+        'name'        => $full,
+        'slug'        => make_slug($name),
+        'description' => $description,
+        'owner_id'    => $uid,
+        'sort'        => 50,
+        'created_at'  => now_str(),
+    ], 0);
+
+    // 创建者自动获得读写权限
+    insert_row('group_user', [
+        'group_id'   => $gid,
+        'user_id'    => $uid,
+        'can_read'   => 1,
+        'can_write'  => 1,
+        'created_at' => now_str(),
+    ]);
+    perm_flush($uid);
+
+    // 把新库绑定给创建它的这把 Key（读写）
+    $kid = (int)($caps['key_id'] ?? 0);
+    if ($kid > 0) {
+        try {
+            $keyRow = one('SELECT * FROM ' . tbl('api_keys') . ' WHERE id = ?', [$kid]);
+            if ($keyRow) {
+                /*
+                 * 老 Key 可能靠 api_keys.group_id 兜底（api_key_groups 没有任何行）。
+                 * 一旦我们插入新行，key_bindings() 就只认连接表，老绑定会凭空消失。
+                 * 所以先把兜底绑定原样物化成连接表行，再追加新库。
+                 */
+                $hasRows = one('SELECT id FROM ' . tbl('api_key_groups') . ' WHERE key_id = ? LIMIT 1', [$kid]) !== null;
+                if (!$hasRows) {
+                    foreach (key_bindings($keyRow) as $bg => $bb) {
+                        insert_row('api_key_groups', [
+                            'key_id'     => $kid,
+                            'group_id'   => (int)$bg,
+                            'node_read'  => !empty($bb['read']) ? 1 : 0,
+                            'node_write' => !empty($bb['write']) ? 1 : 0,
+                            'created_at' => now_str(),
+                        ]);
+                    }
+                }
+                insert_row('api_key_groups', [
+                    'key_id'     => $kid,
+                    'group_id'   => $gid,
+                    'node_read'  => 1,
+                    'node_write' => 1,
+                    'created_at' => now_str(),
+                ]);
+                // 总闸：新库可写可读；旧的只写/只读行仍由各自的 node_read/node_write 约束
+                $upd = ['can_read' => 1, 'can_write' => 1];
+                if ((int)($keyRow['group_id'] ?? 0) <= 0) {
+                    $upd['group_id'] = $gid;
+                }
+                update_row('api_keys', $kid, $upd);
+            }
+        } catch (Throwable $e) {
+            // 自动绑定失败不影响库已经建好；下次编辑 Key 时可手动勾选
+        }
+    }
+
+    audit('api_create_group', 'id=' . $gid . ' key=' . $kid . ' name=' . $name);
+    $g = group_by_id($gid);
+    return [
+        'id'          => $gid,
+        'name'        => (string)($g['name'] ?? $full),
+        'slug'        => (string)($g['slug'] ?? ''),
+        'parent_id'   => 0,
+        'depth'       => 0,
+        'description' => $description,
+        'created_at'  => (string)($g['created_at'] ?? now_str()),
+    ];
 }
 
 /**
@@ -705,7 +828,7 @@ function key_grant_from_post(int $uid): array
 }
 
 /**
- * 修改一把已有 Key 的名称 / 有效期 / 授权范围（3.1.2）。
+ * 修改一把已有 Key 的名称 / 有效期 / 授权范围（3.1.2；3.1.3 加「允许创建知识库」）。
  *
  * 不换 Key 明文（已接入的 Agent 不需要改配置），只重写两张绑定表并同步
  * api_keys 的主分组 / 全局读写开关。调用方负责校验「本人、未吊销」；
@@ -715,10 +838,13 @@ function key_grant_from_post(int $uid): array
  *   key_caps() 的 group_id 只作展示与兜底，绑定的第一个节点是用户最直观的
  *   「主范围」。旧值可能已经被取消勾选，留着会让列表显示指向一个未授权节点。
  *
+ * 3.1.3：$canCreate = true 时允许「一个节点/条目都不绑」——只给创建知识库
+ * 权限的 Key 是合法形态（主分组留 0，只开 can_create_group）。
+ *
  * @param array<int, array{id:int, read:bool, write:bool}> $nodes
  * @param array<int, array{id:int, read:bool, write:bool}> $entries
  */
-function update_api_key_grant(int $keyId, string $name, array $nodes, array $entries, ?string $expiresAt): void
+function update_api_key_grant(int $keyId, string $name, array $nodes, array $entries, ?string $expiresAt, bool $canCreate = false): void
 {
     if ($keyId <= 0) {
         throw new RuntimeException('Key 不存在');
@@ -769,19 +895,23 @@ function update_api_key_grant(int $keyId, string $name, array $nodes, array $ent
         $eBind[$eid]['write'] = $eBind[$eid]['write'] || $write;
     }
 
-    if (!$order && !$eOrder) {
-        throw new RuntimeException('至少要绑定一个分组或一条内容');
+    $hasScope = (bool)($order || $eOrder);
+    if (!$hasScope && !$canCreate) {
+        throw new RuntimeException('至少要绑定一个分组或一条内容，或勾选允许创建知识库');
     }
 
-    if (!$order) {
+    if (!$order && $eOrder) {
         // 只有条目白名单：主分组取第一条所在的分组，仅作占位、不写连接表
         $g0 = (int)val('SELECT group_id FROM ' . tbl('entries') . ' WHERE id = ?', [$eOrder[0]], 0);
         if ($g0 <= 0) {
             throw new RuntimeException('勾选的内容已被删除，无法保存');
         }
         $primary = $g0;
-    } else {
+    } elseif ($order) {
         $primary = $order[0];
+    } else {
+        // 只给创建知识库权限：不绑任何节点/条目，主分组留 0
+        $primary = 0;
     }
 
     $anyWrite = false;
@@ -824,11 +954,12 @@ function update_api_key_grant(int $keyId, string $name, array $nodes, array $ent
             ]);
         }
         update_row('api_keys', $keyId, [
-            'name'       => mb_substr($name !== '' ? $name : 'default', 0, 100, 'UTF-8'),
-            'group_id'   => $primary,
-            'can_read'   => 1,
-            'can_write'  => $anyWrite ? 1 : 0,
-            'expires_at' => $expiresAt,
+            'name'             => mb_substr($name !== '' ? $name : 'default', 0, 100, 'UTF-8'),
+            'group_id'         => $primary,
+            'can_read'         => $hasScope ? 1 : 0,
+            'can_write'        => $anyWrite ? 1 : 0,
+            'can_create_group' => $canCreate ? 1 : 0,
+            'expires_at'       => $expiresAt,
         ]);
         if ($started) {
             $pdo->commit();

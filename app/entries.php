@@ -188,7 +188,7 @@ function paginate(int $total, int $perPage, int $page): array
  * @param array $entryIds 条目级白名单（3.0.0）：`[entryId, ...]` 或
  *                        `[[ 'id'=>9,'read'=>1,'write'=>0 ], ...]`
  */
-function issue_api_key(int $userId, string $name, $groupId, bool $canRead, bool $canWrite, ?string $expiresAt, array $entryIds = []): array
+function issue_api_key(int $userId, string $name, $groupId, bool $canRead, bool $canWrite, ?string $expiresAt, array $entryIds = [], bool $canCreate = false): array
 {
     /** @var array<int, array{read:bool,write:bool}> $bind */
     $bind = [];
@@ -277,10 +277,11 @@ function issue_api_key(int $userId, string $name, $groupId, bool $canRead, bool 
     }
 
     $gids = $order;
-    if (!$gids && !$eOrder) {
-        throw new RuntimeException('至少要绑定一个分组或一条内容');
+    $hasScope = (bool)($order || $eOrder);
+    if (!$gids && !$eOrder && !$canCreate) {
+        throw new RuntimeException('至少要绑定一个分组或一条内容，或勾选允许创建知识库');
     }
-    if (!$gids) {
+    if (!$gids && $eOrder) {
         // 只有条目白名单：主分组取第一条所在的分组，纯占位
         $g0 = val('SELECT group_id FROM ' . tbl('entries') . ' WHERE id = ?', [$eOrder[0]], 0);
         $gids = [(int)$g0 ?: 0];
@@ -289,7 +290,8 @@ function issue_api_key(int $userId, string $name, $groupId, bool $canRead, bool 
         }
         $bind[$gids[0]] = ['read' => false, 'write' => false];
     }
-    $primary = $gids[0];
+    // 3.1.3：允许「只给创建知识库权限、不绑任何节点/条目」的 Key，主分组留 0 占位
+    $primary = $gids ? $gids[0] : 0;
 
     // Key 的全局开关由节点开关汇总而来：只要有一个节点可写，这把 Key 整体就是可写的。
     // 反过来不能这么推——全局开关是 2.x 的「总闸」，老调用点还在用它做粗判。
@@ -303,8 +305,9 @@ function issue_api_key(int $userId, string $name, $groupId, bool $canRead, bool 
         if ($b['write']) { $anyWrite = true; }
         if ($b['read']) { $anyRead = true; }
     }
-    $keyRead = $anyRead || $canRead;
-    $keyWrite = $anyWrite || ($canWrite && $anyRead);
+    // 没有任何节点/条目授权时（仅创建权限），读写总闸都关着，避免列表误显示「读」
+    $keyRead = $hasScope && ($anyRead || $canRead);
+    $keyWrite = $hasScope && ($anyWrite || ($canWrite && $anyRead));
 
     $raw = 'kb_' . bin2hex(random_bytes(6)) . '_' . bin2hex(random_bytes(20));
     $prefix = substr($raw, 0, 15);
@@ -314,10 +317,11 @@ function issue_api_key(int $userId, string $name, $groupId, bool $canRead, bool 
         'key_prefix' => $prefix,
         'key_hash'   => key_hash($raw),
         'key_plain'  => secret_encrypt($raw),
-        'group_id'   => $primary,
-        'can_read'   => $keyRead ? 1 : 0,
-        'can_write'  => $keyWrite ? 1 : 0,
-        'expires_at' => $expiresAt,
+        'group_id'        => $primary,
+        'can_read'        => $keyRead ? 1 : 0,
+        'can_write'       => $keyWrite ? 1 : 0,
+        'can_create_group' => $canCreate ? 1 : 0,
+        'expires_at'      => $expiresAt,
         'revoked'    => 0,
         'created_at' => now_str(),
     ]);

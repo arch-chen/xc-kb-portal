@@ -164,7 +164,8 @@ function api_handle(): void
     [$key, $user] = $auth;
     $caps = key_caps($key, $user);
 
-    if (($caps['read'] || $caps['write']) === false) {
+    // 3.1.3：只开了「创建知识库」权限、一个节点/条目都没绑的 Key 也必须能进路由
+    if ($caps['read'] === false && $caps['write'] === false && empty($caps['create_group'])) {
         api_fail('forbidden', '该 API Key 对应的用户已失去所绑定分组的权限，请重新授权', 403);
     }
 
@@ -194,6 +195,7 @@ function api_handle(): void
             'pinned'  => array_map(static fn($eid) => ['id' => (int)$eid, 'kind' => 'entry'],
                                    $caps['read_entry_ids'] ?? []),
             'scopes'  => ['read' => $caps['read'], 'write' => $caps['write'],
+                          'create_group' => caps_can_create_group($caps),
                           'entry_read' => count($caps['read_entry_ids'] ?? []),
                           'entry_write' => count($caps['write_entry_ids'] ?? [])],
             'entries' => $g ? group_entry_count((int)$g['id']) : 0,
@@ -228,6 +230,32 @@ function api_handle(): void
             ];
         }
         json_out(['ok' => true, 'data' => $data]);
+    }
+
+    // ---- POST /v1/groups （3.1.3：新建顶级知识库，需要 Key 开启「允许创建知识库」）----
+    if ($path === '/v1/groups' && $method === 'POST') {
+        if (!caps_can_create_group($caps)) {
+            api_fail('forbidden', '这把 API Key 没有创建知识库的权限，请到「我的 API Key」编辑并勾选「允许创建知识库」', 403);
+        }
+        $src = api_body();
+        $name = trim((string)($src['name'] ?? ''));
+        $desc = trim((string)($src['description'] ?? ''));
+        try {
+            $g = key_create_group($caps, $user, $name, $desc);
+        } catch (Throwable $e) {
+            api_fail('bad_request', $e->getMessage(), 400);
+        }
+        json_out(['ok' => true, 'data' => [
+            'id'          => (int)$g['id'],
+            'name'        => $g['name'],
+            'slug'        => $g['slug'],
+            'parent_id'   => 0,
+            'depth'       => 0,
+            'description' => $g['description'],
+            'created_at'  => $g['created_at'],
+            'read'        => true,
+            'write'       => true,
+        ]]);
     }
 
     // ---- /v1/search  （GET 用 query，POST 用 JSON，长问题建议 POST）----

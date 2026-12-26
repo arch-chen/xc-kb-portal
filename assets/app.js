@@ -347,7 +347,7 @@
     });
   }
 
-  /* ============ 建 Key 的树形分级勾选（3.0.0） ============
+  /* ============ 建 Key / 改 Key 的树形分级勾选（3.0.0，3.1.3 改为多实例） ============
    * 3.0.0 之前这里是一对全局「读 / 写」开关，勾组多选后只有「全部都能写」
    * 才允许勾写。那个模型现在不成立了：写权限是**逐节点**的，
    * 勾 A 库写 + B 库只读是合法且常见的配置。
@@ -356,13 +356,19 @@
    *   ① 未勾「读」的行，它的「写」自动取消并禁用（写必然含读）
    *   ② 勾了上级时给下级标一个视觉提示（不影响提交，服务端按继承算）
    *   ③ 汇总已勾节点数，让人提交前知道自己授了多大范围
+   *
+   * 3.1.3 起同一页上可能同时有「新建表单」和「编辑弹窗」两棵勾选树（外加弹窗是
+   * 点开才 fetch 进来的），所以不再按 id 找节点，而是按 [data-tree-pick-wrap]
+   * 作用域初始化；弹窗内容插入后再对片段调一次 initTreePicks() 即可。
    */
-  (function treePick() {
-    var box = document.getElementById('keyTreePick');
+  function initTreePick(wrap) {
+    if (!wrap || wrap.getAttribute('data-pick-ready') === '1') return;
+    var box = wrap.querySelector('.tree-pick');
     if (!box) return;
+    wrap.setAttribute('data-pick-ready', '1');
 
     var rows = box.querySelectorAll('.pick-row');
-    var summary = document.getElementById('pickSummary');
+    var summary = wrap.querySelector('[data-pick-summary]');
 
     function rowOf(el) {
       return el.closest ? el.closest('.pick-row') : null;
@@ -446,7 +452,7 @@
     });
 
     // 快捷：把能写的节点全勾成读写 / 清空
-    var allBtn = document.getElementById('pickAllWrite');
+    var allBtn = wrap.querySelector('[data-pick-all-write]');
     if (allBtn) {
       allBtn.addEventListener('click', function () {
         Array.prototype.forEach.call(rows, function (row) {
@@ -460,7 +466,8 @@
         });
         summarize();
       });
-    }    var clearBtn = document.getElementById('pickClear');
+    }
+    var clearBtn = wrap.querySelector('[data-pick-clear]');
     if (clearBtn) {
       clearBtn.addEventListener('click', function () {
         Array.prototype.forEach.call(box.querySelectorAll('input[type=checkbox]'), function (b) {
@@ -472,6 +479,119 @@
         });
         summarize();
       });
+    }
+  }
+
+  function initTreePicks(root) {
+    var list = (root || document).querySelectorAll('[data-tree-pick-wrap]');
+    Array.prototype.forEach.call(list, initTreePick);
+  }
+  initTreePicks(document);
+
+  /* ============ API Key 编辑弹窗（3.1.3） ============
+   * 点列表里的「编辑」（[data-key-edit]）→ fetch ?r=key_edit_form&id=ID 拿表单片段
+   * → 填进 #keyEditBody → 打开 #keyEditMask。
+   * 不打 JS 时 href 仍指向 ?r=keys&edit=ID（服务端已把同一片段预渲染进弹窗并带 on 类）。
+   */
+  (function keyEditModal() {
+    var mask = document.getElementById('keyEditMask');
+    if (!mask) return;
+    var body = document.getElementById('keyEditBody');
+    var titleEl = mask.querySelector('[data-edit-title]');
+    var boxEl = mask.querySelector('.key-edit-box');
+    if (!body) return;
+    var lastFocus = null;
+    var busy = false;
+
+    function open() {
+      lastFocus = document.activeElement;
+      mask.classList.add('on');
+      mask.setAttribute('aria-hidden', 'false');
+      document.body.classList.add('modal-open');
+    }
+    function close() {
+      mask.classList.remove('on');
+      mask.setAttribute('aria-hidden', 'true');
+      document.body.classList.remove('modal-open');
+      if (lastFocus && lastFocus.focus) { try { lastFocus.focus(); } catch (e) {} }
+    }
+    function focusFirst() {
+      var el = body.querySelector('input[name="name"]') || body.querySelector('input, button');
+      if (el && el.focus) { try { el.focus(); } catch (e) {} }
+    }
+
+    document.addEventListener('click', function (ev) {
+      var t = ev.target;
+      if (!t || !t.closest) return;
+
+      var link = t.closest('[data-key-edit]');
+      if (link) {
+        // 中键 / Ctrl+点击等照旧走整页兜底
+        if (ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey || ev.button !== 0) return;
+        ev.preventDefault();
+        if (busy) return;
+        busy = true;
+        var url = link.getAttribute('data-url') || link.getAttribute('href');
+        body.innerHTML = '<div class="hint muted">正在读取…</div>';
+        if (titleEl) titleEl.textContent = '编辑 Key';
+        open();
+        fetch(url, { credentials: 'same-origin', headers: { 'Accept': 'text/html' } })
+          .then(function (r) {
+            return r.text().then(function (txt) { return { ok: r.ok, status: r.status, txt: txt }; });
+          })
+          .then(function (res) {
+            if (!res.ok) {
+              var msg = '';
+              try {
+                var d = JSON.parse(res.txt);
+                msg = (d && d.error && d.error.message) || '';
+              } catch (e) {}
+              body.innerHTML = '';
+              var err = document.createElement('div');
+              err.className = 'hint err';
+              err.textContent = msg || ('读取失败（HTTP ' + res.status + '）');
+              body.appendChild(err);
+              busy = false;
+              return;
+            }
+            body.innerHTML = res.txt;
+            var f = body.querySelector('[data-key-edit-form]');
+            if (f && titleEl) {
+              var tt = f.getAttribute('data-edit-title') || '';
+              if (tt) titleEl.textContent = tt;
+            }
+            initTreePicks(body);
+            focusFirst();
+            busy = false;
+          })
+          .catch(function () {
+            body.innerHTML = '<div class="hint err">读取失败，请检查网络后重试。</div>';
+            busy = false;
+          });
+        return;
+      }
+
+      if (t.closest('[data-modal-close]') && mask.contains(t.closest('[data-modal-close]'))) {
+        ev.preventDefault();
+        close();
+        return;
+      }
+      // 点遮罩空白处关闭（但框内点击不关）
+      if (t === mask) {
+        close();
+      }
+    });
+
+    document.addEventListener('keydown', function (ev) {
+      if (ev.key === 'Escape' && mask.classList.contains('on')) {
+        ev.preventDefault();
+        close();
+      }
+    });
+
+    if (boxEl) {
+      // 初始整页打开（?r=keys&edit=ID）时把焦点放到名称框
+      if (mask.classList.contains('on')) focusFirst();
     }
   })();
 

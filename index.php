@@ -38,6 +38,7 @@ $routes = [
     'keys'         => 'ctrl_keys',
     'docs'         => 'ctrl_docs',
     'key_reveal'   => 'ctrl_key_reveal',
+    'key_edit_form' => 'ctrl_key_edit_form',
     'group_new'    => 'ctrl_group_new',
     'group_rename' => 'ctrl_group_rename',
     // 分组复制 / 迁移给另一个用户（2.8.2）
